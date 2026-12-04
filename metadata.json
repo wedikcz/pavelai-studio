@@ -1,0 +1,6 @@
+{
+  "name": "PavelAI Studio",
+  "description": "Autonomous multi-agent workflow documentation SaaS with deterministic policy routing, RL strategy harness, and Manus-like Open WebUI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
