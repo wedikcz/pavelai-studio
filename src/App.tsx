@@ -15,11 +15,14 @@ import { Sidebar, type WorkspaceTab } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { MissionControlView } from './components/MissionControlView.tsx';
 import { StudioConsoleView } from './components/StudioConsoleView.tsx';
+import { CopilotSdkStudioView } from './components/CopilotSdkStudioView.tsx';
 import { PolicyAuditView } from './components/PolicyAuditView.tsx';
 import { RLHarnessView } from './components/RLHarnessView.tsx';
 import { ModelPlaneView } from './components/ModelPlaneView.tsx';
+import { FrontierOmniView } from './components/FrontierOmniView.tsx';
 import { EvidenceDocsView } from './components/EvidenceDocsView.tsx';
 import { SandboxTrustView } from './components/SandboxTrustView.tsx';
+import { OpenAntCommercialView } from './components/OpenAntCommercialView.tsx';
 
 interface StudioStatePayload {
   missions: Mission[];
@@ -391,6 +394,17 @@ export default function App() {
                 />
               )}
               {activeTab === 'studio' && <StudioConsoleView />}
+              {activeTab === 'copilot-sdk' && (
+                <CopilotSdkStudioView
+                  hasGeminiKey={hasGeminiKey}
+                  onEpisodeRecorded={(episode, updatedArms) => {
+                    setEpisodes((prev) =>
+                      prev.some((e) => e.id === episode.id) ? prev : [...prev, episode]
+                    );
+                    setBanditArms(updatedArms);
+                  }}
+                />
+              )}
               {activeTab === 'policy-audit' && <PolicyAuditView />}
               {activeTab === 'rl-harness' && (
                 <RLHarnessView
@@ -407,6 +421,9 @@ export default function App() {
                   onSelectModel={handleSelectModel}
                 />
               )}
+              {activeTab === 'frontier-omni' && (
+                <FrontierOmniView hasGeminiKey={hasGeminiKey} />
+              )}
               {activeTab === 'evidence-docs' && (
                 <EvidenceDocsView
                   documents={documents}
@@ -421,6 +438,7 @@ export default function App() {
                   onShredMission={handleShredMission}
                 />
               )}
+              {activeTab === 'openant-commercial' && <OpenAntCommercialView />}
             </>
           )}
         </main>

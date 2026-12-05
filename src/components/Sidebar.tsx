@@ -1,11 +1,14 @@
 import React from 'react';
 import {
   Activity,
+  Bot,
   Cpu,
   FileCheck2,
   GitBranch,
   Network,
+  Scale,
   ShieldCheck,
+  Sparkles,
   TerminalSquare,
   X,
 } from 'lucide-react';
@@ -14,11 +17,14 @@ import type { Mission } from '../engine/types.ts';
 export type WorkspaceTab =
   | 'missions'
   | 'studio'
+  | 'copilot-sdk'
   | 'policy-audit'
   | 'rl-harness'
   | 'model-plane'
+  | 'frontier-omni'
   | 'evidence-docs'
-  | 'sandbox-trust';
+  | 'sandbox-trust'
+  | 'openant-commercial';
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -37,11 +43,14 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'missions', label: 'Mission Control', icon: TerminalSquare },
   { id: 'studio', label: 'Studio & Swarm', icon: Network },
+  { id: 'copilot-sdk', label: 'Copilot & SDKs', icon: Bot },
   { id: 'policy-audit', label: 'Policy Audit', icon: GitBranch },
   { id: 'rl-harness', label: 'RL Harness', icon: Activity },
   { id: 'model-plane', label: 'Model Plane', icon: Cpu },
+  { id: 'frontier-omni', label: 'Frontier & MCP', icon: Sparkles },
   { id: 'evidence-docs', label: 'Evidence & Docs', icon: FileCheck2 },
   { id: 'sandbox-trust', label: 'Sandbox & Trust', icon: ShieldCheck },
+  { id: 'openant-commercial', label: 'OpenAnt & SaaS', icon: Scale },
 ];
 
 function formatMissionStatus(status: Mission['status']): {

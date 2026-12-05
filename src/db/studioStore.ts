@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import type { RLEpisode } from '../engine/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +103,7 @@ export interface StudioWorkflowRun {
     step_name: string;
     status: string;
     attempts: number;
+    reward_share: number;
     checkpoint_json: string;
     error_message: string | null;
   }>;
@@ -114,6 +116,49 @@ export interface StudioAuditLog {
   severity: string;
   action: string;
   detail: string;
+  created_at: string;
+}
+
+export interface TenantPlanRecord {
+  tenant_id: string;
+  plan_tier: 'starter' | 'pro' | 'enterprise';
+  monthly_quota_requests: number;
+  rpm_limit: number;
+  sla_target_pct: number;
+  max_swarms: number;
+  updated_at: string;
+}
+
+export interface TenantApiKeyRecord {
+  id: string;
+  tenant_id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  status: 'active' | 'revoked';
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface UsageMeteringRecord {
+  tenant_id: string;
+  period_month: string;
+  requests_count: number;
+  tokens_estimated: number;
+  openant_scans_count: number;
+  rl_episodes_count: number;
+  updated_at: string;
+}
+
+export interface OpenAntScanSummary {
+  id: string;
+  tenant_id: string;
+  target_name: string;
+  language: string;
+  stage1_count: number;
+  confirmed_count: number;
+  mitigated_count: number;
+  fp_reduction_pct: number;
   created_at: string;
 }
 
@@ -170,17 +215,17 @@ export const STUDIO_FOLLOWUPS: StudioFollowupItem[] = [
     rank: 6,
     title: 'RL Reward Attribution per Swarm Step (Credit Assignment)',
     impact: 'High',
-    status: 'Next',
+    status: 'Implemented',
     rationale:
-      'Extend episode rewards from mission-level aggregates to per-agent step contributions so the UCB1 router can optimize individual handoff roles.',
+      'Extended workflow_steps with reward_share credit assignment so UCB1 policy audits trace individual agent handoff contributions and recovery penalties.',
   },
   {
     rank: 7,
     title: 'Idempotency Keys on Gateway & Handoff Mutations',
     impact: 'Medium',
-    status: 'Next',
+    status: 'Implemented',
     rationale:
-      'Attach X-Idempotency-Key headers on /v1/chat/completions and /api/studio/handoff to prevent duplicate workflow runs on client retries.',
+      'Enforced tenant-scoped X-Idempotency-Key persistence on /v1/chat/completions and /api/studio/handoff to prevent duplicate runs during network retries.',
   },
 ];
 
@@ -188,11 +233,20 @@ export class StudioSqliteStore {
   private db: DatabaseSync;
 
   constructor(dbPath = ':memory:') {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
     const schemaPath = path.resolve(__dirname, '../../orchestrator/schema.sql');
     const ddl = fs.readFileSync(schemaPath, 'utf8');
     this.db.exec(ddl);
+    const stepCols = this.db.prepare('PRAGMA table_info(workflow_steps)').all() as Array<{
+      name: string;
+    }>;
+    if (!stepCols.some((c) => c.name === 'reward_share')) {
+      this.db.exec('ALTER TABLE workflow_steps ADD COLUMN reward_share REAL NOT NULL DEFAULT 0.0;');
+    }
     this.seedDefaults();
   }
 
@@ -397,6 +451,19 @@ export class StudioSqliteStore {
       now
     );
 
+    const insertPlan = this.db.prepare(
+      'INSERT INTO tenant_plans (tenant_id, plan_tier, monthly_quota_requests, rpm_limit, sla_target_pct, max_swarms, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    insertPlan.run('tenant-redhat-sec', 'enterprise', 1000000, 1200, 99.95, 100, now);
+    insertPlan.run('tenant-pavel-lab', 'pro', 150000, 240, 99.9, 12, now);
+
+    const insertUsage = this.db.prepare(
+      'INSERT INTO usage_metering (tenant_id, period_month, requests_count, tokens_estimated, openant_scans_count, rl_episodes_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    const periodMonth = now.slice(0, 7);
+    insertUsage.run('tenant-redhat-sec', periodMonth, 1420, 48200, 1, 6, now);
+    insertUsage.run('tenant-pavel-lab', periodMonth, 185, 6400, 0, 2, now);
+
     this.logAudit(
       'tenant-redhat-sec',
       'system',
@@ -518,7 +585,7 @@ export class StudioSqliteStore {
       .all(tenantId) as Array<Omit<StudioWorkflowRun, 'steps'>>;
 
     const stepStmt = this.db.prepare(
-      'SELECT id, step_index, agent_id, step_name, status, attempts, checkpoint_json, error_message FROM workflow_steps WHERE run_id = ? AND tenant_id = ? ORDER BY step_index ASC'
+      'SELECT id, step_index, agent_id, step_name, status, attempts, reward_share, checkpoint_json, error_message FROM workflow_steps WHERE run_id = ? AND tenant_id = ? ORDER BY step_index ASC'
     );
 
     const workflowRuns: StudioWorkflowRun[] = rawRuns.map((r) => ({
@@ -614,15 +681,13 @@ export class StudioSqliteStore {
       );
     }
 
-    const activeSessions = this.db
-      .prepare(
-        "SELECT id FROM sessions WHERE lead_agent_id = ? AND tenant_id = ? AND status IN ('active', 'paused')"
-      )
+    const allSessions = this.db
+      .prepare('SELECT id FROM sessions WHERE lead_agent_id = ? AND tenant_id = ?')
       .all(agentId, tenantId) as Array<{ id: string }>;
 
-    if (activeSessions.length > 0) {
+    if (allSessions.length > 0) {
       throw new StudioHttpError(
-        `Cannot delete agent "${agent.name}": assigned to ${activeSessions.length} active session(s).`,
+        `Cannot delete agent "${agent.name}": referenced by ${allSessions.length} session(s).`,
         409,
         'agent_in_active_session'
       );
@@ -654,7 +719,15 @@ export class StudioSqliteStore {
       );
     }
 
-    this.db.prepare('DELETE FROM agents WHERE id = ? AND tenant_id = ?').run(agentId, tenantId);
+    try {
+      this.db.prepare('DELETE FROM agents WHERE id = ? AND tenant_id = ?').run(agentId, tenantId);
+    } catch (err) {
+      throw new StudioHttpError(
+        `Cannot delete agent "${agent.name}": relational constraint enforced (${err instanceof Error ? err.message : 'FK restrict'}).`,
+        409,
+        'relational_restrict'
+      );
+    }
     this.logAudit(tenantId, 'operator', 'info', 'agent.deleted', `Deleted unassigned agent ${agent.name} (${agentId}).`);
   }
 
@@ -709,15 +782,13 @@ export class StudioSqliteStore {
       throw new StudioHttpError(`Swarm "${swarmId}" not found.`, 404, 'not_found');
     }
 
-    const activeSessions = this.db
-      .prepare(
-        "SELECT id FROM sessions WHERE swarm_id = ? AND tenant_id = ? AND status IN ('active', 'paused')"
-      )
+    const sessions = this.db
+      .prepare('SELECT id FROM sessions WHERE swarm_id = ? AND tenant_id = ?')
       .all(swarmId, tenantId) as Array<{ id: string }>;
 
-    if (activeSessions.length > 0) {
+    if (sessions.length > 0) {
       throw new StudioHttpError(
-        `Cannot delete swarm "${swarm.name}": bound to ${activeSessions.length} active session(s).`,
+        `Cannot delete swarm "${swarm.name}": bound to ${sessions.length} session(s).`,
         409,
         'swarm_has_active_sessions'
       );
@@ -735,12 +806,20 @@ export class StudioSqliteStore {
       );
     }
 
-    this.db
-      .prepare('DELETE FROM swarm_members WHERE swarm_id = ? AND tenant_id = ?')
-      .run(swarmId, tenantId);
-    this.db
-      .prepare('DELETE FROM swarms WHERE id = ? AND tenant_id = ?')
-      .run(swarmId, tenantId);
+    try {
+      this.db
+        .prepare('DELETE FROM swarm_members WHERE swarm_id = ? AND tenant_id = ?')
+        .run(swarmId, tenantId);
+      this.db
+        .prepare('DELETE FROM swarms WHERE id = ? AND tenant_id = ?')
+        .run(swarmId, tenantId);
+    } catch (err) {
+      throw new StudioHttpError(
+        `Cannot delete swarm "${swarm.name}": relational constraint enforced (${err instanceof Error ? err.message : 'FK restrict'}).`,
+        409,
+        'relational_restrict'
+      );
+    }
 
     this.logAudit(tenantId, 'operator', 'info', 'swarm.deleted', `Deleted swarm ${swarm.name} (${swarmId}).`);
   }
@@ -764,6 +843,28 @@ export class StudioSqliteStore {
       );
     }
 
+    const sessions = this.db
+      .prepare('SELECT id FROM sessions WHERE project_id = ? AND tenant_id = ?')
+      .all(projectId, tenantId) as Array<{ id: string }>;
+    if (sessions.length > 0) {
+      throw new StudioHttpError(
+        `Cannot delete project "${project.name}": owns ${sessions.length} session(s).`,
+        409,
+        'project_has_sessions'
+      );
+    }
+
+    const runs = this.db
+      .prepare('SELECT id FROM workflow_runs WHERE project_id = ? AND tenant_id = ?')
+      .all(projectId, tenantId) as Array<{ id: string }>;
+    if (runs.length > 0) {
+      throw new StudioHttpError(
+        `Cannot delete project "${project.name}": owns ${runs.length} workflow run(s).`,
+        409,
+        'project_has_runs'
+      );
+    }
+
     const sources = this.db
       .prepare('SELECT id FROM grounding_sources WHERE project_id = ? AND tenant_id = ?')
       .all(projectId, tenantId) as Array<{ id: string }>;
@@ -775,9 +876,17 @@ export class StudioSqliteStore {
       );
     }
 
-    this.db
-      .prepare('DELETE FROM projects WHERE id = ? AND tenant_id = ?')
-      .run(projectId, tenantId);
+    try {
+      this.db
+        .prepare('DELETE FROM projects WHERE id = ? AND tenant_id = ?')
+        .run(projectId, tenantId);
+    } catch (err) {
+      throw new StudioHttpError(
+        `Cannot delete project "${project.name}": relational constraint enforced (${err instanceof Error ? err.message : 'FK restrict'}).`,
+        409,
+        'relational_restrict'
+      );
+    }
   }
 
   transitionSession(
@@ -903,15 +1012,19 @@ export class StudioSqliteStore {
 
     const insertStep = this.db.prepare(
       `INSERT INTO workflow_steps
-       (id, run_id, tenant_id, step_index, agent_id, step_name, status, attempts, checkpoint_json, error_message, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, run_id, tenant_id, step_index, agent_id, step_name, status, attempts, reward_share, checkpoint_json, error_message, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
+
+    const baseShare = 1 / Math.max(1, members.length);
 
     members.forEach((member, idx) => {
       const stepIndex = idx + 1;
       const stepId = `${runId}-s${stepIndex}`;
       const recovered = Boolean(input.simulateFailure && idx === 1);
       const attempts = recovered ? 2 : 1;
+      const penalty = recovered ? 0.12 : 0;
+      const rewardShare = Number(Math.max(0, baseShare - penalty).toFixed(3));
       const stepName = `${member.handoff_role} (${member.agent_name})`;
 
       const summary =
@@ -927,6 +1040,7 @@ export class StudioSqliteStore {
         handoffFrom: idx > 0 ? members[idx - 1].agent_id : null,
         agentId: member.agent_id,
         recovered,
+        rewardShare,
         sourceCount: sources.length,
       });
 
@@ -939,6 +1053,7 @@ export class StudioSqliteStore {
         stepName,
         'completed',
         attempts,
+        rewardShare,
         checkpointJson,
         recovered ? 'Recovered from transient step timeout on attempt 1' : null,
         this.now()
@@ -951,6 +1066,7 @@ export class StudioSqliteStore {
         step_name: stepName,
         status: 'completed',
         attempts,
+        reward_share: rewardShare,
         checkpoint_json: checkpointJson,
         error_message: recovered ? 'Recovered from transient step timeout on attempt 1' : null,
       });
@@ -986,6 +1102,665 @@ export class StudioSqliteStore {
       created_at: now,
       updated_at: updated,
       steps,
+    };
+  }
+
+  getIdempotentResponse<T = unknown>(
+    tenantId: string,
+    idempotencyKey: string
+  ): { endpoint: string; statusCode: number; body: T; createdAt: string } | null {
+    const key = idempotencyKey.trim();
+    if (!key) return null;
+    const row = this.db
+      .prepare(
+        'SELECT endpoint, status_code, response_body, created_at FROM idempotency_keys WHERE tenant_id = ? AND idempotency_key = ?'
+      )
+      .get(tenantId, key) as
+      | { endpoint: string; status_code: number; response_body: string; created_at: string }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      endpoint: row.endpoint,
+      statusCode: row.status_code,
+      body: JSON.parse(row.response_body) as T,
+      createdAt: row.created_at,
+    };
+  }
+
+  saveIdempotentResponse(
+    tenantId: string,
+    idempotencyKey: string,
+    endpoint: string,
+    statusCode: number,
+    body: unknown
+  ): void {
+    const key = idempotencyKey.trim();
+    if (!key) return;
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO idempotency_keys
+         (tenant_id, idempotency_key, endpoint, status_code, response_body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(tenantId, key, endpoint, statusCode, JSON.stringify(body), this.now());
+  }
+
+  private currentPeriodMonth(): string {
+    return this.now().slice(0, 7);
+  }
+
+  ensureTenantExists(tenantId: string): void {
+    const row = this.db.prepare('SELECT id FROM tenants WHERE id = ?').get(tenantId) as
+      | { id: string }
+      | undefined;
+    if (!row) {
+      throw new StudioHttpError(`Tenant "${tenantId}" not found.`, 404, 'tenant_not_found');
+    }
+  }
+
+  getTenantPlan(tenantId: string): TenantPlanRecord {
+    this.ensureTenantExists(tenantId);
+    const row = this.db
+      .prepare('SELECT * FROM tenant_plans WHERE tenant_id = ?')
+      .get(tenantId) as TenantPlanRecord | undefined;
+    if (row) return row;
+
+    const now = this.now();
+    this.db
+      .prepare(
+        'INSERT INTO tenant_plans (tenant_id, plan_tier, monthly_quota_requests, rpm_limit, sla_target_pct, max_swarms, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(tenantId, 'starter', 25000, 60, 99.5, 3, now);
+    return {
+      tenant_id: tenantId,
+      plan_tier: 'starter',
+      monthly_quota_requests: 25000,
+      rpm_limit: 60,
+      sla_target_pct: 99.5,
+      max_swarms: 3,
+      updated_at: now,
+    };
+  }
+
+  updateTenantPlan(
+    tenantId: string,
+    tier: 'starter' | 'pro' | 'enterprise'
+  ): TenantPlanRecord {
+    this.ensureTenantExists(tenantId);
+    const presets: Record<
+      'starter' | 'pro' | 'enterprise',
+      { quota: number; rpm: number; sla: number; maxSwarms: number }
+    > = {
+      starter: { quota: 25000, rpm: 60, sla: 99.5, maxSwarms: 3 },
+      pro: { quota: 150000, rpm: 240, sla: 99.9, maxSwarms: 12 },
+      enterprise: { quota: 1000000, rpm: 1200, sla: 99.95, maxSwarms: 100 },
+    };
+    const spec = presets[tier];
+    if (!spec) {
+      throw new StudioHttpError(`Invalid plan tier "${tier}".`, 400, 'invalid_plan');
+    }
+    const now = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO tenant_plans (tenant_id, plan_tier, monthly_quota_requests, rpm_limit, sla_target_pct, max_swarms, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id) DO UPDATE SET
+           plan_tier = excluded.plan_tier,
+           monthly_quota_requests = excluded.monthly_quota_requests,
+           rpm_limit = excluded.rpm_limit,
+           sla_target_pct = excluded.sla_target_pct,
+           max_swarms = excluded.max_swarms,
+           updated_at = excluded.updated_at`
+      )
+      .run(tenantId, tier, spec.quota, spec.rpm, spec.sla, spec.maxSwarms, now);
+
+    this.logAudit(
+      tenantId,
+      'billing',
+      'info',
+      'plan.updated',
+      `Updated commercial plan to "${tier}" (quota=${spec.quota}/mo, rpm=${spec.rpm}, sla=${spec.sla}%).`
+    );
+
+    return {
+      tenant_id: tenantId,
+      plan_tier: tier,
+      monthly_quota_requests: spec.quota,
+      rpm_limit: spec.rpm,
+      sla_target_pct: spec.sla,
+      max_swarms: spec.maxSwarms,
+      updated_at: now,
+    };
+  }
+
+  /**
+   * Generates a scoped tenant API key (`pvl_live_<24 hex chars>`).
+   * Stores ONLY the SHA-256 hash and non-secret prefix in SQLite; raw token is returned once.
+   */
+  createApiKey(
+    tenantId: string,
+    name: string,
+    scopes: string[] = ['read', 'worker', 'mcp', 'openant']
+  ): { record: TenantApiKeyRecord; plainTextKey: string } {
+    this.ensureTenantExists(tenantId);
+    const cleanName = name.trim();
+    if (!cleanName) {
+      throw new StudioHttpError('API key name is required.', 400, 'invalid_input');
+    }
+    const secretBody = crypto.randomBytes(16).toString('hex');
+    const plainTextKey = `pvl_live_${secretBody}`;
+    const keyPrefix = plainTextKey.slice(0, 15);
+    const keyHash = crypto.createHash('sha256').update(plainTextKey, 'utf8').digest('hex');
+    const id = `key-${crypto.randomBytes(4).toString('hex')}`;
+    const now = this.now();
+    const cleanScopes = Array.from(new Set(scopes.map((s) => s.trim()).filter(Boolean)));
+
+    this.db
+      .prepare(
+        `INSERT INTO tenant_api_keys
+         (id, tenant_id, name, key_prefix, key_hash, scopes_json, status, last_used_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?)`
+      )
+      .run(id, tenantId, cleanName, keyPrefix, keyHash, JSON.stringify(cleanScopes), now);
+
+    this.logAudit(
+      tenantId,
+      'security',
+      'info',
+      'apikey.created',
+      `Issued scoped API key "${cleanName}" (${keyPrefix}...) stored as SHA-256 digest.`
+    );
+
+    return {
+      record: {
+        id,
+        tenant_id: tenantId,
+        name: cleanName,
+        key_prefix: keyPrefix,
+        scopes: cleanScopes,
+        status: 'active',
+        last_used_at: null,
+        created_at: now,
+      },
+      plainTextKey,
+    };
+  }
+
+  verifyApiKey(
+    rawKey: string
+  ): {
+    valid: boolean;
+    tenantId: string;
+    keyId: string;
+    name: string;
+    keyPrefix: string;
+    scopes: string[];
+  } | null {
+    const clean = rawKey.trim();
+    if (!clean.startsWith('pvl_live_')) return null;
+
+    const candidateHashHex = crypto.createHash('sha256').update(clean, 'utf8').digest('hex');
+    const candidatePrefix = clean.slice(0, 15);
+    const rows = this.db
+      .prepare(
+        "SELECT id, tenant_id, name, key_prefix, key_hash, scopes_json, status FROM tenant_api_keys WHERE key_prefix = ? AND status = 'active'"
+      )
+      .all(candidatePrefix) as Array<{
+      id: string;
+      tenant_id: string;
+      name: string;
+      key_prefix: string;
+      key_hash: string;
+      scopes_json: string;
+      status: string;
+    }>;
+
+    const candidateBuf = Buffer.from(candidateHashHex, 'hex');
+    for (const row of rows) {
+      const storedBuf = Buffer.from(row.key_hash, 'hex');
+      if (
+        storedBuf.length === candidateBuf.length &&
+        crypto.timingSafeEqual(storedBuf, candidateBuf)
+      ) {
+        const now = this.now();
+        this.db
+          .prepare('UPDATE tenant_api_keys SET last_used_at = ? WHERE id = ?')
+          .run(now, row.id);
+        return {
+          valid: true,
+          tenantId: row.tenant_id,
+          keyId: row.id,
+          name: row.name,
+          keyPrefix: row.key_prefix,
+          scopes: JSON.parse(row.scopes_json) as string[],
+        };
+      }
+    }
+    return null;
+  }
+
+  revokeApiKey(tenantId: string, keyId: string): TenantApiKeyRecord {
+    const row = this.db
+      .prepare(
+        'SELECT id, tenant_id, name, key_prefix, scopes_json, status, last_used_at, created_at FROM tenant_api_keys WHERE id = ? AND tenant_id = ?'
+      )
+      .get(keyId, tenantId) as
+      | {
+          id: string;
+          tenant_id: string;
+          name: string;
+          key_prefix: string;
+          scopes_json: string;
+          status: string;
+          last_used_at: string | null;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) {
+      throw new StudioHttpError(`API key "${keyId}" not found in tenant "${tenantId}".`, 404, 'not_found');
+    }
+    this.db
+      .prepare("UPDATE tenant_api_keys SET status = 'revoked' WHERE id = ? AND tenant_id = ?")
+      .run(keyId, tenantId);
+    this.logAudit(
+      tenantId,
+      'security',
+      'warn',
+      'apikey.revoked',
+      `Revoked API key "${row.name}" (${row.key_prefix}...).`
+    );
+    return {
+      id: row.id,
+      tenant_id: row.tenant_id,
+      name: row.name,
+      key_prefix: row.key_prefix,
+      scopes: JSON.parse(row.scopes_json) as string[],
+      status: 'revoked',
+      last_used_at: row.last_used_at,
+      created_at: row.created_at,
+    };
+  }
+
+  listApiKeys(tenantId: string): TenantApiKeyRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, tenant_id, name, key_prefix, scopes_json, status, last_used_at, created_at FROM tenant_api_keys WHERE tenant_id = ? ORDER BY created_at DESC'
+      )
+      .all(tenantId) as Array<{
+      id: string;
+      tenant_id: string;
+      name: string;
+      key_prefix: string;
+      scopes_json: string;
+      status: 'active' | 'revoked';
+      last_used_at: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      tenant_id: r.tenant_id,
+      name: r.name,
+      key_prefix: r.key_prefix,
+      scopes: JSON.parse(r.scopes_json) as string[],
+      status: r.status,
+      last_used_at: r.last_used_at,
+      created_at: r.created_at,
+    }));
+  }
+
+  recordUsage(
+    tenantId: string,
+    delta: { requests?: number; tokens?: number; openantScans?: number; rlEpisodes?: number }
+  ): UsageMeteringRecord {
+    const tenantExists = this.db.prepare('SELECT id FROM tenants WHERE id = ?').get(tenantId) as
+      | { id: string }
+      | undefined;
+    const effectiveTenant = tenantExists ? tenantId : 'tenant-redhat-sec';
+    const month = this.currentPeriodMonth();
+    const now = this.now();
+    const reqDelta = Math.max(0, delta.requests ?? 0);
+    const tokDelta = Math.max(0, delta.tokens ?? 0);
+    const scanDelta = Math.max(0, delta.openantScans ?? 0);
+    const rlDelta = Math.max(0, delta.rlEpisodes ?? 0);
+
+    this.db
+      .prepare(
+        `INSERT INTO usage_metering (tenant_id, period_month, requests_count, tokens_estimated, openant_scans_count, rl_episodes_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, period_month) DO UPDATE SET
+           requests_count = usage_metering.requests_count + excluded.requests_count,
+           tokens_estimated = usage_metering.tokens_estimated + excluded.tokens_estimated,
+           openant_scans_count = usage_metering.openant_scans_count + excluded.openant_scans_count,
+           rl_episodes_count = usage_metering.rl_episodes_count + excluded.rl_episodes_count,
+           updated_at = excluded.updated_at`
+      )
+      .run(effectiveTenant, month, reqDelta, tokDelta, scanDelta, rlDelta, now);
+
+    return this.getUsageMetering(effectiveTenant);
+  }
+
+  getUsageMetering(tenantId: string): UsageMeteringRecord {
+    const month = this.currentPeriodMonth();
+    const row = this.db
+      .prepare('SELECT * FROM usage_metering WHERE tenant_id = ? AND period_month = ?')
+      .get(tenantId, month) as UsageMeteringRecord | undefined;
+    if (row) return row;
+    return {
+      tenant_id: tenantId,
+      period_month: month,
+      requests_count: 0,
+      tokens_estimated: 0,
+      openant_scans_count: 0,
+      rl_episodes_count: 0,
+      updated_at: this.now(),
+    };
+  }
+
+  saveOpenAntScan(
+    tenantId: string,
+    scan: {
+      scanId: string;
+      targetName: string;
+      language: string;
+      stage1Candidates: number;
+      confirmedExploitable: number;
+      mitigatedFalsePositives: number;
+      fpReductionPct: number;
+      fullReport: unknown;
+      createdAt: string;
+    }
+  ): void {
+    const effectiveTenant = this.db.prepare('SELECT id FROM tenants WHERE id = ?').get(tenantId)
+      ? tenantId
+      : 'tenant-redhat-sec';
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO openant_scans
+         (id, tenant_id, target_name, language, stage1_count, confirmed_count, mitigated_count, fp_reduction_pct, report_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        scan.scanId,
+        effectiveTenant,
+        scan.targetName,
+        scan.language,
+        scan.stage1Candidates,
+        scan.confirmedExploitable,
+        scan.mitigatedFalsePositives,
+        scan.fpReductionPct,
+        JSON.stringify(scan.fullReport),
+        scan.createdAt
+      );
+    this.recordUsage(effectiveTenant, { openantScans: 1, requests: 1 });
+    this.logAudit(
+      effectiveTenant,
+      'openant-verifier',
+      scan.confirmedExploitable > 0 ? 'warn' : 'info',
+      'openant.scan',
+      `Scanned ${scan.targetName}: stage1=${scan.stage1Candidates}, confirmed=${scan.confirmedExploitable}, mitigated_fp=${scan.mitigatedFalsePositives} (${scan.fpReductionPct}% FP reduction).`
+    );
+  }
+
+  getOpenAntScan(tenantId: string, scanId: string): { report: Record<string, unknown> } | null {
+    const row = this.db
+      .prepare('SELECT report_json FROM openant_scans WHERE id = ? AND tenant_id = ?')
+      .get(scanId, tenantId) as { report_json: string } | undefined;
+    if (!row) return null;
+    return { report: JSON.parse(row.report_json) as Record<string, unknown> };
+  }
+
+  listOpenAntScans(tenantId: string, limit = 15): OpenAntScanSummary[] {
+    return this.db
+      .prepare(
+        'SELECT id, tenant_id, target_name, language, stage1_count, confirmed_count, mitigated_count, fp_reduction_pct, created_at FROM openant_scans WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?'
+      )
+      .all(tenantId, limit) as unknown as OpenAntScanSummary[];
+  }
+
+  getCommercialAggregateMetrics(): {
+    activeApiKeysTotal: number;
+    openAntScansTotal: number;
+    openAntConfirmedTotal: number;
+  } {
+    const keysRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM tenant_api_keys WHERE status = 'active'")
+      .get() as { cnt: number };
+    const scanRow = this.db
+      .prepare(
+        'SELECT COUNT(*) as totalScans, COALESCE(SUM(confirmed_count), 0) as totalConfirmed FROM openant_scans'
+      )
+      .get() as { totalScans: number; totalConfirmed: number };
+    return {
+      activeApiKeysTotal: keysRow?.cnt ?? 0,
+      openAntScansTotal: scanRow?.totalScans ?? 0,
+      openAntConfirmedTotal: scanRow?.totalConfirmed ?? 0,
+    };
+  }
+
+  getCommercialOverview(tenantId: string) {
+    const plan = this.getTenantPlan(tenantId);
+    const usage = this.getUsageMetering(tenantId);
+    const apiKeys = this.listApiKeys(tenantId);
+    const recentScans = this.listOpenAntScans(tenantId, 10);
+    return {
+      tenantId,
+      plan,
+      usage,
+      apiKeys,
+      recentScans,
+    };
+  }
+
+  getSystemKv<T = unknown>(key: string): T | null {
+    const row = this.db
+      .prepare('SELECT value_json FROM system_kv WHERE key = ?')
+      .get(key) as { value_json: string } | undefined;
+    if (!row) return null;
+    return JSON.parse(row.value_json) as T;
+  }
+
+  setSystemKv(key: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO system_kv (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(key, JSON.stringify(value), this.now());
+  }
+
+  getOrCreateEd25519Keypair(): {
+    publicKeyPem: string;
+    privateKeyPem: string;
+    publicKeyFingerprint: string;
+  } {
+    const existing = this.getSystemKv<{ publicKeyPem?: string; privateKeyPem?: string }>(
+      'ed25519_signing_keypair'
+    );
+    if (existing?.publicKeyPem && existing?.privateKeyPem) {
+      const publicKeyFingerprint = `fp:ed25519:${crypto
+        .createHash('sha256')
+        .update(existing.publicKeyPem)
+        .digest('hex')
+        .slice(0, 16)}`;
+      return {
+        publicKeyPem: existing.publicKeyPem,
+        privateKeyPem: existing.privateKeyPem,
+        publicKeyFingerprint,
+      };
+    }
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    this.setSystemKv('ed25519_signing_keypair', { publicKeyPem, privateKeyPem });
+    const publicKeyFingerprint = `fp:ed25519:${crypto
+      .createHash('sha256')
+      .update(publicKeyPem)
+      .digest('hex')
+      .slice(0, 16)}`;
+    return { publicKeyPem, privateKeyPem, publicKeyFingerprint };
+  }
+
+  listRlEpisodes(limit = 200): RLEpisode[] {
+    const rows = this.db
+      .prepare('SELECT episode_json FROM rl_episodes ORDER BY created_at ASC, id ASC LIMIT ?')
+      .all(limit) as Array<{ episode_json: string }>;
+    return rows.map((r) => JSON.parse(r.episode_json) as RLEpisode);
+  }
+
+  hydrateRlEpisodes(seedEpisodes: RLEpisode[]): RLEpisode[] {
+    const existing = this.listRlEpisodes(500);
+    if (existing.length > 0) {
+      return existing;
+    }
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO rl_episodes
+       (id, tenant_id, mission_id, strategy_arm, reward, outcome, episode_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const ep of seedEpisodes) {
+      stmt.run(
+        ep.id,
+        'tenant-redhat-sec',
+        ep.missionId,
+        ep.strategyArm,
+        ep.reward,
+        ep.outcome,
+        JSON.stringify(ep),
+        ep.createdAt
+      );
+    }
+    return this.listRlEpisodes(500);
+  }
+
+  saveRlEpisode(episode: RLEpisode, tenantId = 'tenant-redhat-sec'): void {
+    const tenantExists = this.db.prepare('SELECT id FROM tenants WHERE id = ?').get(tenantId) as
+      | { id: string }
+      | undefined;
+    const effectiveTenant = tenantExists ? tenantId : 'tenant-redhat-sec';
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO rl_episodes
+         (id, tenant_id, mission_id, strategy_arm, reward, outcome, episode_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        episode.id,
+        effectiveTenant,
+        episode.missionId,
+        episode.strategyArm,
+        episode.reward,
+        episode.outcome,
+        JSON.stringify(episode),
+        episode.createdAt
+      );
+    this.recordUsage(effectiveTenant, { rlEpisodes: 1 });
+  }
+
+  getStorageMetrics(): {
+    tenantsCount: number;
+    projectsCount: number;
+    agentsCount: number;
+    swarmsCount: number;
+    sessionsCount: number;
+    runsCount: number;
+    stepsCount: number;
+    auditLogsCount: number;
+    sourcesCount: number;
+    idempotencyKeysCount: number;
+    apiKeysCount: number;
+    openAntScansCount: number;
+    rlEpisodesCount: number;
+    foreignKeysEnforced: boolean;
+  } {
+    const getCount = (table: string): number => {
+      try {
+        const row = this.db.prepare(`SELECT COUNT(*) as count FROM ${table}`).get() as { count: number };
+        return row?.count ?? 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const pragmaFk = this.db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+
+    return {
+      tenantsCount: getCount('tenants'),
+      projectsCount: getCount('projects'),
+      agentsCount: getCount('agents'),
+      swarmsCount: getCount('swarms'),
+      sessionsCount: getCount('sessions'),
+      runsCount: getCount('workflow_runs'),
+      stepsCount: getCount('workflow_steps'),
+      auditLogsCount: getCount('audit_logs'),
+      sourcesCount: getCount('grounding_sources'),
+      idempotencyKeysCount: getCount('idempotency_keys'),
+      apiKeysCount: getCount('tenant_api_keys'),
+      openAntScansCount: getCount('openant_scans'),
+      rlEpisodesCount: getCount('rl_episodes'),
+      foreignKeysEnforced: Boolean(pragmaFk?.foreign_keys),
+    };
+  }
+
+  exportBackupSnapshot(): {
+    timestamp: string;
+    version: string;
+    metrics: ReturnType<StudioSqliteStore['getStorageMetrics']>;
+    tenants: unknown[];
+    projects: unknown[];
+    agents: unknown[];
+    swarms: unknown[];
+    swarmMembers: unknown[];
+    sessions: unknown[];
+    groundingSources: unknown[];
+    workflowRuns: unknown[];
+    workflowSteps: unknown[];
+    auditLogs: unknown[];
+    idempotencyKeys: unknown[];
+    tenantPlans: unknown[];
+    apiKeysRedacted: unknown[];
+    usageMetering: unknown[];
+    rlEpisodes: unknown[];
+  } {
+    const selectAll = (table: string) => {
+      try {
+        return this.db.prepare(`SELECT * FROM ${table} ORDER BY created_at DESC LIMIT 500`).all();
+      } catch {
+        try {
+          return this.db.prepare(`SELECT * FROM ${table} LIMIT 500`).all();
+        } catch {
+          return [];
+        }
+      }
+    };
+
+    return {
+      timestamp: this.now(),
+      version: '2.0.0',
+      metrics: this.getStorageMetrics(),
+      tenants: selectAll('tenants'),
+      projects: selectAll('projects'),
+      agents: selectAll('agents'),
+      swarms: selectAll('swarms'),
+      swarmMembers: selectAll('swarm_members'),
+      sessions: selectAll('sessions'),
+      groundingSources: selectAll('grounding_sources'),
+      workflowRuns: selectAll('workflow_runs'),
+      workflowSteps: selectAll('workflow_steps'),
+      auditLogs: selectAll('audit_logs'),
+      idempotencyKeys: selectAll('idempotency_keys'),
+      tenantPlans: selectAll('tenant_plans'),
+      apiKeysRedacted: this.db
+        .prepare(
+          'SELECT id, tenant_id, name, key_prefix, scopes_json, status, last_used_at, created_at FROM tenant_api_keys LIMIT 500'
+        )
+        .all(),
+      usageMetering: selectAll('usage_metering'),
+      rlEpisodes: selectAll('rl_episodes'),
     };
   }
 }

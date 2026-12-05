@@ -1,0 +1,42 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pavelai-studio:latest
+    container_name: pavelai-studio
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - STUDIO_DB_PATH=/app/data/studio.sqlite
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:3000}
+      - APP_URL=${APP_URL:-}
+      # Injected at runtime or via .env
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - studio-data:/app/data
+
+  # Optional: Automatic SSL reverse proxy (Caddy)
+  # Uncomment if you point a domain (e.g. your-domain.duckdns.org) to your OCI public IP
+  # caddy:
+  #   image: caddy:2-alpine
+  #   container_name: caddy-proxy
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile
+  #     - caddy-data:/data
+  #     - caddy-config:/config
+  #   depends_on:
+  #     - app
+
+volumes:
+  studio-data:
+    name: pavelai-studio-data
+  # caddy-data:
+  # caddy-config:

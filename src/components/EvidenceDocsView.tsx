@@ -56,6 +56,42 @@ export const EvidenceDocsView: React.FC<EvidenceDocsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadTypst = (doc: WorkflowDocument) => {
+    const blob = new Blob([doc.typstSource || `#heading[${doc.title}]\n`], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = window.document.createElement('a');
+    a.href = url;
+    a.download = `${doc.id}.typ`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadProvenanceJson = (doc: WorkflowDocument) => {
+    const bundle = {
+      id: doc.id,
+      missionId: doc.missionId,
+      title: doc.title,
+      version: doc.version,
+      artifactHash: doc.artifactHash,
+      signatureEd25519: doc.signatureEd25519,
+      publicKeyFingerprint: doc.publicKeyFingerprint,
+      modelProfile: doc.modelProfile,
+      signedAt: doc.signedAt,
+      linkedClaims: claims.filter((c) => doc.claimIds.includes(c.id)),
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = window.document.createElement('a');
+    a.href = url;
+    a.download = `${doc.id}.provenance.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="grid grid-cols-1 gap-6 p-4 sm:p-6 xl:grid-cols-12">
       {/* Left List: Signed Workflow Documents */}
@@ -158,6 +194,22 @@ export const EvidenceDocsView: React.FC<EvidenceDocsViewProps> = ({
                   >
                     <Lock className="h-3.5 w-3.5 text-emerald-400" />
                     <span>Verify Ed25519</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadTypst(activeDoc)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#334155] bg-[#161C26] px-3 py-2 text-xs font-medium text-white hover:border-[#475569] whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5 text-sky-400" />
+                    <span>Export .typ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadProvenanceJson(activeDoc)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#334155] bg-[#161C26] px-3 py-2 text-xs font-medium text-white hover:border-[#475569] whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Export .json</span>
                   </button>
                   <button
                     type="button"

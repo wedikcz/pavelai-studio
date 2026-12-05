@@ -1,22 +1,24 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   CheckCircle2,
   FlaskConical,
+  History,
   Minus,
+  Pause,
   Play,
   RotateCcw,
   Search,
-  ShieldAlert,
-  Sliders,
+  SkipBack,
+  SkipForward,
   Sparkles,
-  TrendingDown,
-  TrendingUp,
 } from 'lucide-react';
 import type { RLEpisode, StrategyArm, StrategyArmId } from '../engine/types.ts';
 import {
+  buildEpisodeTimeline,
   evaluateOfflineScenario,
   SCENARIO_PRESETS,
   type MockEnvironmentState,
@@ -47,6 +49,67 @@ export const RLHarnessView: React.FC<RLHarnessViewProps> = ({
     return evaluateOfflineScenario(banditArms, episodes, SCENARIO_PRESETS[0]);
   });
   const [isSimulating, setIsSimulating] = useState(false);
+
+  // Timeline Replay State
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>(
+    () => episodes[episodes.length - 1]?.id ?? ''
+  );
+  const [scrubStepIndex, setScrubStepIndex] = useState<number>(5);
+  const [isPlayingReplay, setIsPlayingReplay] = useState<boolean>(false);
+  const timelineRef = useRef<HTMLElement | null>(null);
+
+  const replayEpisode = useMemo(() => {
+    return (
+      episodes.find((ep) => ep.id === selectedEpisodeId) ??
+      episodes[episodes.length - 1]
+    );
+  }, [episodes, selectedEpisodeId]);
+
+  const replaySteps = useMemo(() => {
+    return replayEpisode ? buildEpisodeTimeline(replayEpisode) : [];
+  }, [replayEpisode]);
+
+  const activeReplayStep = useMemo(() => {
+    if (replaySteps.length === 0) return undefined;
+    const clampedIdx = Math.max(0, Math.min(replaySteps.length - 1, scrubStepIndex - 1));
+    return replaySteps[clampedIdx];
+  }, [replaySteps, scrubStepIndex]);
+
+  useEffect(() => {
+    if (!isPlayingReplay) return;
+    const maxSteps = Math.max(1, replaySteps.length);
+    const timer = setInterval(() => {
+      setScrubStepIndex((prev) => {
+        if (prev >= maxSteps) {
+          setIsPlayingReplay(false);
+          return maxSteps;
+        }
+        return prev + 1;
+      });
+    }, 900);
+    return () => clearInterval(timer);
+  }, [isPlayingReplay, replaySteps.length]);
+
+  const handleSelectReplayEpisode = (episodeId: string, startStep = 5, scrollIntoView = false) => {
+    setSelectedEpisodeId(episodeId);
+    setScrubStepIndex(startStep);
+    setIsPlayingReplay(false);
+    if (scrollIntoView) {
+      timelineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  };
+
+  const handleTogglePlayReplay = () => {
+    const maxSteps = Math.max(1, replaySteps.length);
+    if (isPlayingReplay) {
+      setIsPlayingReplay(false);
+      return;
+    }
+    if (scrubStepIndex >= maxSteps) {
+      setScrubStepIndex(1);
+    }
+    setIsPlayingReplay(true);
+  };
 
   const handleApplyPreset = (index: number) => {
     setActivePresetIndex(index);
@@ -228,28 +291,35 @@ export const RLHarnessView: React.FC<RLHarnessViewProps> = ({
                 />
               )}
 
-              {chartPoints.map((p) => (
-                <g key={p.ep.id}>
-                  <circle
-                    cx={p.x}
-                    cy={p.y}
-                    r="4.5"
-                    fill={p.ep.outcome === 'blocked' ? '#DC2626' : '#22C55E'}
-                    stroke="#090C10"
-                    strokeWidth="1.5"
-                  />
-                  <text
-                    x={p.x}
-                    y={178}
-                    textAnchor="middle"
-                    fill="#94A3B8"
-                    fontSize="9"
-                    fontFamily="JetBrains Mono, monospace"
+              {chartPoints.map((p) => {
+                const isSelectedEp = replayEpisode?.id === p.ep.id;
+                return (
+                  <g
+                    key={p.ep.id}
+                    className="cursor-pointer"
+                    onClick={() => handleSelectReplayEpisode(p.ep.id, 5, true)}
                   >
-                    {p.ep.id}
-                  </text>
-                </g>
-              ))}
+                    <circle
+                      cx={p.x}
+                      cy={p.y}
+                      r={isSelectedEp ? '6.5' : '4.5'}
+                      fill={p.ep.outcome === 'blocked' ? '#DC2626' : '#22C55E'}
+                      stroke={isSelectedEp ? '#F8FAFC' : '#090C10'}
+                      strokeWidth={isSelectedEp ? '2' : '1.5'}
+                    />
+                    <text
+                      x={p.x}
+                      y={178}
+                      textAnchor="middle"
+                      fill={isSelectedEp ? '#FB7185' : '#94A3B8'}
+                      fontSize="9"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {p.ep.id}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
           </div>
         </section>
@@ -308,6 +378,310 @@ export const RLHarnessView: React.FC<RLHarnessViewProps> = ({
           </div>
         </section>
       </div>
+
+      {/* RL Episode Timeline Replay Section */}
+      <section
+        ref={timelineRef}
+        aria-label="RL Episode Timeline Replay"
+        className="rounded-xl border border-[#232B38] bg-[#11161E] p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#232B38] pb-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 text-[#FB7185]" />
+              <h2 className="font-display text-sm font-semibold text-white">
+                Episode Timeline Replay
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Scrub step-by-step through logged bandit decision episodes to inspect exact state hash transitions and cumulative reward attribution.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Replay Episode Selector"
+              value={replayEpisode?.id ?? ''}
+              onChange={(e) => handleSelectReplayEpisode(e.target.value, 5)}
+              className="max-w-[320px] rounded-lg border border-[#232B38] bg-[#0D1117] px-3 py-1.5 font-mono text-xs text-white focus:border-[#E11D48] focus:outline-none"
+            >
+              {episodes
+                .slice()
+                .reverse()
+                .map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.id} · {ep.strategyArm} ({ep.reward.toFixed(3)})
+                  </option>
+                ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlayingReplay(false);
+                setScrubStepIndex(1);
+              }}
+              aria-label="Reset replay to step 1"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#334155] bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Step 1</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlayingReplay(false);
+                setScrubStepIndex((prev) => Math.max(1, prev - 1));
+              }}
+              disabled={scrubStepIndex <= 1}
+              aria-label="Previous replay step"
+              className="rounded-lg border border-[#334155] bg-[#0D1117] p-1.5 text-slate-300 hover:text-white disabled:opacity-40"
+            >
+              <SkipBack className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleTogglePlayReplay}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#BE123C] whitespace-nowrap shrink-0"
+            >
+              {isPlayingReplay ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  <span>Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  <span>Replay</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlayingReplay(false);
+                setScrubStepIndex((prev) => Math.min(replaySteps.length || 5, prev + 1));
+              }}
+              disabled={scrubStepIndex >= (replaySteps.length || 5)}
+              aria-label="Next replay step"
+              className="rounded-lg border border-[#334155] bg-[#0D1117] p-1.5 text-slate-300 hover:text-white disabled:opacity-40"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {replayEpisode && replaySteps.length > 0 && activeReplayStep ? (
+          <div className="mt-4 space-y-4">
+            {/* Step Scrubber Bar & Breadcrumb Track */}
+            <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <span className="font-mono text-[#FB7185]">{replayEpisode.id}</span>
+                  <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
+                  <span className="font-medium text-white">{replayEpisode.missionTitle}</span>
+                </div>
+                <span className="font-mono tabular-nums text-slate-300">
+                  Step {activeReplayStep.stepNumber} / {replaySteps.length} · Elapsed{' '}
+                  {activeReplayStep.elapsedMs}ms / {replayEpisode.latencyMs}ms
+                </span>
+              </div>
+
+              <input
+                type="range"
+                min={1}
+                max={replaySteps.length}
+                step={1}
+                value={scrubStepIndex}
+                onChange={(e) => {
+                  setIsPlayingReplay(false);
+                  setScrubStepIndex(parseInt(e.target.value, 10));
+                }}
+                aria-label="Scrub episode step"
+                className="mt-3 w-full accent-[#E11D48]"
+              />
+
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-5">
+                {replaySteps.map((step) => {
+                  const isActive = step.stepNumber === activeReplayStep.stepNumber;
+                  const isReached = step.stepNumber <= activeReplayStep.stepNumber;
+                  return (
+                    <button
+                      key={step.stepNumber}
+                      type="button"
+                      onClick={() => {
+                        setIsPlayingReplay(false);
+                        setScrubStepIndex(step.stepNumber);
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                        isActive
+                          ? 'border-[#E11D48] bg-[#E11D48]/15 text-white'
+                          : isReached
+                            ? 'border-[#334155] bg-[#161C26] text-slate-200 hover:border-[#475569]'
+                            : 'border-[#232B38] bg-[#090C10] text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 font-mono text-[11px]">
+                        <span>Step {step.stepNumber}</span>
+                        <span
+                          className={`tabular-nums ${
+                            step.deltaReward >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {step.deltaReward >= 0
+                            ? `+${step.deltaReward.toFixed(3)}`
+                            : step.deltaReward.toFixed(3)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] font-medium">
+                        {step.capability}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* State Transition & Cumulative Reward Calculation Grid */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4 lg:col-span-6">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-white">
+                    {activeReplayStep.stepNumber}. {activeReplayStep.title}
+                  </h3>
+                  <span
+                    className={`font-mono text-[11px] font-medium ${
+                      activeReplayStep.status === 'blocked'
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                    }`}
+                  >
+                    {activeReplayStep.tierLabel} · {activeReplayStep.status}
+                  </span>
+                </div>
+
+                <div className="mt-3 rounded-md border border-[#1E2633] bg-[#090C10] p-3 font-mono text-xs">
+                  <div className="text-[11px] text-slate-400">State Hash Transition</div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-slate-200">
+                    <span className="text-slate-400">{activeReplayStep.stateHashBefore}</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-[#FB7185]" />
+                    <span className="font-semibold text-white">{activeReplayStep.stateHashAfter}</span>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                  <div className="rounded bg-[#11161E] px-2.5 py-2 text-slate-300">
+                    <div className="text-slate-500">Step Duration</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {activeReplayStep.stepDurationMs}ms
+                    </div>
+                  </div>
+                  <div className="rounded bg-[#11161E] px-2.5 py-2 text-slate-300">
+                    <div className="text-slate-500">Step Tokens</div>
+                    <div className="mt-0.5 font-semibold text-white">
+                      {activeReplayStep.tokensUsed.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="rounded bg-[#11161E] px-2.5 py-2 text-slate-300">
+                    <div className="text-slate-500">Cumulative Tokens</div>
+                    <div className="mt-0.5 font-semibold text-sky-400">
+                      {activeReplayStep.cumulativeTokens.toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                <p className="mt-3 text-xs leading-relaxed text-slate-300">
+                  {activeReplayStep.decisionRationale}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4 lg:col-span-6">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-white">
+                    Reward Attribution Calculation (Through Step {activeReplayStep.stepNumber})
+                  </h3>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-emerald-400">
+                    Total {activeReplayStep.cumulativeReward.toFixed(3)}
+                  </span>
+                </div>
+
+                <div className="mt-3 space-y-1.5 font-mono text-xs tabular-nums">
+                  {(
+                    [
+                      {
+                        label: 'Grounding Score (0.55 weight)',
+                        delta: activeReplayStep.deltaComponents.groundingScore,
+                        cum: activeReplayStep.cumulativeComponents.groundingScore,
+                        cls: 'text-emerald-400',
+                      },
+                      {
+                        label: 'Determinism Bonus (0.25 weight)',
+                        delta: activeReplayStep.deltaComponents.determinismBonus,
+                        cum: activeReplayStep.cumulativeComponents.determinismBonus,
+                        cls: 'text-sky-400',
+                      },
+                      {
+                        label: 'Latency Penalty (-latency / 60s)',
+                        delta: activeReplayStep.deltaComponents.latencyPenalty,
+                        cum: activeReplayStep.cumulativeComponents.latencyPenalty,
+                        cls: 'text-rose-400',
+                      },
+                      {
+                        label: 'Token Cost Penalty (-tokens / 50k)',
+                        delta: activeReplayStep.deltaComponents.costPenalty,
+                        cum: activeReplayStep.cumulativeComponents.costPenalty,
+                        cls: 'text-rose-400',
+                      },
+                      {
+                        label: 'Operator Approval Gate Bonus',
+                        delta: activeReplayStep.deltaComponents.humanApprovalBonus,
+                        cum: activeReplayStep.cumulativeComponents.humanApprovalBonus,
+                        cls: 'text-amber-400',
+                      },
+                    ] as const
+                  ).map((row) => (
+                    <div
+                      key={row.label}
+                      className="flex items-center justify-between gap-2 rounded bg-[#11161E] px-3 py-1.5"
+                    >
+                      <span className="font-sans text-[11px] text-slate-300">{row.label}</span>
+                      <div className="flex items-center gap-3 text-[11px]">
+                        <span className="text-slate-400">
+                          Δ {row.delta >= 0 ? `+${row.delta.toFixed(3)}` : row.delta.toFixed(3)}
+                        </span>
+                        <span className={`font-semibold ${row.cls}`}>
+                          {row.cum >= 0 ? `+${row.cum.toFixed(3)}` : row.cum.toFixed(3)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mt-3 flex items-center justify-between border-t border-[#232B38] pt-2.5 font-mono text-xs tabular-nums">
+                  <span className="font-sans text-slate-400">
+                    Step Delta:{' '}
+                    <span className="font-mono font-semibold text-slate-200">
+                      {activeReplayStep.deltaReward >= 0
+                        ? `+${activeReplayStep.deltaReward.toFixed(3)}`
+                        : activeReplayStep.deltaReward.toFixed(3)}
+                    </span>
+                  </span>
+                  <span className="text-white">
+                    Episode Target: <span className="font-semibold text-emerald-400">{replayEpisode.reward.toFixed(3)}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-4 rounded-lg border border-[#232B38] bg-[#0D1117] p-6 text-center text-xs text-slate-400">
+            No logged RL episodes available for timeline replay yet.
+          </div>
+        )}
+      </section>
 
       {/* Scenario Sandbox & Offline Evaluation Section */}
       <section
@@ -798,12 +1172,13 @@ export const RLHarnessView: React.FC<RLHarnessViewProps> = ({
                 <th className="px-4 py-3 font-medium text-right">Latency</th>
                 <th className="px-4 py-3 font-medium text-right">Reward</th>
                 <th className="px-4 py-3 font-medium">Outcome</th>
+                <th className="px-4 py-3 font-medium text-right">Replay</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E2633]">
               {filteredEpisodes.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-slate-400">
+                  <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
                     No RL episodes match the current filter.{' '}
                     <button
                       type="button"
@@ -818,46 +1193,61 @@ export const RLHarnessView: React.FC<RLHarnessViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredEpisodes.map((ep) => (
-                  <tr key={ep.id} className="hover:bg-[#161C26]/70">
-                    <td className="px-4 py-3 font-mono text-slate-300">{ep.id}</td>
-                    <td className="max-w-[240px] truncate px-4 py-3 font-medium text-slate-100">
-                      {ep.missionTitle}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-300">
-                      {ep.strategyArm}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
-                      +{ep.components.groundingScore.toFixed(2)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
-                      +{ep.components.determinismBonus.toFixed(2)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-400">
-                      {ep.latencyMs}ms
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-white">
-                      {ep.reward.toFixed(3)}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={
-                          ep.outcome === 'verified'
-                            ? 'text-emerald-400'
+                filteredEpisodes.map((ep) => {
+                  const isReplaying = replayEpisode?.id === ep.id;
+                  return (
+                    <tr
+                      key={ep.id}
+                      className={isReplaying ? 'bg-[#E11D48]/10' : 'hover:bg-[#161C26]/70'}
+                    >
+                      <td className="px-4 py-3 font-mono text-slate-300">{ep.id}</td>
+                      <td className="max-w-[240px] truncate px-4 py-3 font-medium text-slate-100">
+                        {ep.missionTitle}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-300">
+                        {ep.strategyArm}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
+                        +{ep.components.groundingScore.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
+                        +{ep.components.determinismBonus.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-400">
+                        {ep.latencyMs}ms
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-white">
+                        {ep.reward.toFixed(3)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={
+                            ep.outcome === 'verified'
+                              ? 'text-emerald-400'
+                              : ep.outcome === 'blocked'
+                                ? 'text-rose-400'
+                                : 'text-amber-400'
+                          }
+                        >
+                          {ep.outcome === 'verified'
+                            ? 'Verified'
                             : ep.outcome === 'blocked'
-                              ? 'text-rose-400'
-                              : 'text-amber-400'
-                        }
-                      >
-                        {ep.outcome === 'verified'
-                          ? 'Verified'
-                          : ep.outcome === 'blocked'
-                            ? 'Blocked'
-                            : 'Partial'}
-                      </span>
-                    </td>
-                  </tr>
-                ))
+                              ? 'Blocked'
+                              : 'Partial'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectReplayEpisode(ep.id, 1, true)}
+                          className="rounded border border-[#334155] bg-[#161C26] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#E11D48] hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          Replay
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

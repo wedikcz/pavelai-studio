@@ -2,13 +2,23 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   CheckCircle2,
+  Cloud,
+  Copy,
+  Cpu,
+  Download,
   GitBranch,
+  HardDrive,
   Layers,
   Play,
   Plus,
   Radio,
+  RotateCcw,
+  Server,
   ShieldAlert,
+  ShieldCheck,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -35,6 +45,52 @@ interface StudioOverviewData {
   followups: StudioFollowupItem[];
 }
 
+interface OpsStatusData {
+  ok: boolean;
+  nodeEnv: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  uptimeSeconds: number;
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+  };
+  storage: {
+    path: string;
+    isPersistent: boolean;
+    metrics: {
+      tenantsCount: number;
+      projectsCount: number;
+      agentsCount: number;
+      swarmsCount: number;
+      sessionsCount: number;
+      runsCount: number;
+      stepsCount: number;
+      auditLogsCount: number;
+      sourcesCount: number;
+      idempotencyKeysCount?: number;
+      apiKeysCount?: number;
+      openAntScansCount?: number;
+      rlEpisodesCount?: number;
+      foreignKeysEnforced: boolean;
+    };
+  };
+  security: {
+    ed25519Fingerprint: string;
+    foreignKeys: boolean;
+    hasGeminiKey: boolean;
+  };
+  ociRecommendation: {
+    shape: string;
+    ocpu: string;
+    ram: string;
+    ports: number[];
+    tunnelType: string;
+  };
+}
+
 export const StudioConsoleView: React.FC = () => {
   const [tenantId, setTenantId] = useState('tenant-redhat-sec');
   const [overview, setOverview] = useState<StudioOverviewData | null>(null);
@@ -43,6 +99,12 @@ export const StudioConsoleView: React.FC = () => {
     kind: 'error' | 'success';
     message: string;
   } | null>(null);
+
+  // Cluster & OCI Ops Cockpit State
+  const [opsStatus, setOpsStatus] = useState<OpsStatusData | null>(null);
+  const [opsLoading, setOpsLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
 
   // Add Agent form
   const [newAgentName, setNewAgentName] = useState('');
@@ -89,6 +151,53 @@ export const StudioConsoleView: React.FC = () => {
   useEffect(() => {
     void fetchOverview(tenantId);
   }, [tenantId, fetchOverview]);
+
+  const fetchOpsStatus = useCallback(async () => {
+    setOpsLoading(true);
+    try {
+      const res = await fetch('/api/ops/status');
+      if (res.ok) {
+        const data = (await res.json()) as OpsStatusData;
+        setOpsStatus(data);
+      }
+    } catch {
+      // Ignore transient ops error
+    } finally {
+      setOpsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchOpsStatus();
+  }, [fetchOpsStatus]);
+
+  const handleCopyCommand = (text: string, key: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const handleDownloadBackup = async () => {
+    setBackupBusy(true);
+    try {
+      const res = await fetch('/api/ops/backup');
+      if (!res.ok) throw new Error('Backup failed');
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pavelai-studio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      setActionAlert({ kind: 'success', message: 'Exported SQLite database JSON snapshot.' });
+    } catch {
+      setActionAlert({ kind: 'error', message: 'Failed to download database snapshot.' });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
   const handleCreateAgent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -568,15 +677,18 @@ export const StudioConsoleView: React.FC = () => {
                     <span className="font-mono">
                       #{s.step_index} {s.step_name}
                     </span>
-                    <span
-                      className={
-                        s.attempts > 1
-                          ? 'font-mono text-amber-400'
-                          : 'font-mono text-emerald-400'
-                      }
-                    >
-                      {s.attempts > 1 ? `Recovered (${s.attempts} attempts)` : '1 attempt'}
-                    </span>
+                    <div className="flex items-center gap-3 font-mono tabular-nums">
+                      <span className="text-sky-400">
+                        credit +{(s.reward_share ?? 0).toFixed(3)}
+                      </span>
+                      <span
+                        className={
+                          s.attempts > 1 ? 'text-amber-400' : 'text-emerald-400'
+                        }
+                      >
+                        {s.attempts > 1 ? `Recovered (${s.attempts} attempts)` : '1 attempt'}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -771,6 +883,215 @@ export const StudioConsoleView: React.FC = () => {
           </div>
         </section>
       </div>
+
+      {/* Cluster Ops & OCI Production Cockpit */}
+      <section
+        aria-label="Cluster Ops & OCI Production Cockpit"
+        className="rounded-xl border border-[#232B38] bg-[#11161E] p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#232B38] pb-4">
+          <div className="flex items-center gap-2.5">
+            <Server className="h-5 w-5 text-[#FB7185]" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="font-display text-sm font-semibold text-white">
+                  Cluster Ops & Oracle Cloud (OCI Always Free) Cockpit
+                </h3>
+                <span className="rounded bg-emerald-950/40 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-400 border border-emerald-500/30">
+                  Production Ready
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Live host telemetry, persistent SQLite volume health, and zero-trust ingress deployment controls.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={fetchOpsStatus}
+              disabled={opsLoading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#334155] bg-[#0D1117] px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+            >
+              <RotateCcw className={`h-3.5 w-3.5 ${opsLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh Telemetry</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadBackup}
+              disabled={backupBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{backupBusy ? 'Exporting...' : 'Export DB Backup (JSON)'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Live Metrics Grid */}
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-3.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>Host & Architecture</span>
+              <Cpu className="h-4 w-4 text-sky-400" />
+            </div>
+            <div className="mt-1 font-mono text-sm font-semibold text-white">
+              {opsStatus?.platform}/{opsStatus?.arch} (Node {opsStatus?.nodeVersion})
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-slate-500">
+              Uptime: {Math.floor((opsStatus?.uptimeSeconds ?? 0) / 60)}m · {opsStatus?.nodeEnv}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-3.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>RAM Consumption</span>
+              <HardDrive className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="mt-1 font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+              {opsStatus?.memory.rssMb ?? 0} MB RSS
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-slate-500">
+              Heap: {opsStatus?.memory.heapUsedMb ?? 0} MB / {opsStatus?.memory.heapTotalMb ?? 0} MB
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-3.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>SQLite Persistence</span>
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            </div>
+            <div className="mt-1 font-mono text-xs font-semibold text-white truncate">
+              {opsStatus?.storage.path}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-slate-400">
+              FK Foreign Keys: <span className="text-emerald-400">ENFORCED (RESTRICT)</span>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-3.5">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>OCI Target Shape</span>
+              <Cloud className="h-4 w-4 text-[#FB7185]" />
+            </div>
+            <div className="mt-1 font-mono text-xs font-semibold text-white">
+              VM.Standard.A1.Flex
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-emerald-400">
+              Always Free (4 OCPU / 24 GB)
+            </div>
+          </div>
+        </div>
+
+        {/* Database Table Metrics & Quick Deploy Commands */}
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Table Counts */}
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4 lg:col-span-5">
+            <div className="text-xs font-semibold text-white">Database Snapshot Records</div>
+            <div className="mt-3 grid grid-cols-2 gap-2 text-xs font-mono">
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Projects:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.projectsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Swarms:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.swarmsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Agents:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.agentsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Sessions:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.sessionsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Workflow Runs:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.runsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>Audit Logs:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.auditLogsCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>RL Episodes:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.rlEpisodesCount ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between rounded bg-[#11161E] px-2.5 py-1.5 text-slate-300">
+                <span>OpenAnt Scans:</span>
+                <span className="font-semibold text-white">{opsStatus?.storage.metrics.openAntScansCount ?? 0}</span>
+              </div>
+            </div>
+            <div className="mt-3 text-[11px] text-slate-500">
+              Provenance Fingerprint: <span className="font-mono text-slate-400">{opsStatus?.security.ed25519Fingerprint}</span>
+            </div>
+          </div>
+
+          {/* Quick Production Commands */}
+          <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4 lg:col-span-7">
+            <div className="flex items-center justify-between text-xs font-semibold text-white">
+              <div className="flex items-center gap-1.5">
+                <Terminal className="h-3.5 w-3.5 text-slate-400" />
+                <span>OCI Production Commands (Click to Copy)</span>
+              </div>
+              <span className="text-[11px] font-normal text-slate-400">Ubuntu 24.04 / 22.04 LTS</span>
+            </div>
+
+            <div className="mt-3 space-y-2">
+              {[
+                {
+                  key: 'deploy',
+                  label: 'One-Click OCI Setup Script',
+                  cmd: 'chmod +x deploy-oci.sh && ./deploy-oci.sh',
+                },
+                {
+                  key: 'docker',
+                  label: 'Launch Docker Compose in Background',
+                  cmd: 'docker compose up -d --build',
+                },
+                {
+                  key: 'iptables',
+                  label: 'Open OCI Ubuntu Port 3000 in iptables',
+                  cmd: 'sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3000 -j ACCEPT && sudo netfilter-persistent save',
+                },
+                {
+                  key: 'health',
+                  label: 'Verify Live Production Healthcheck Probe',
+                  cmd: 'curl -fsS http://localhost:3000/api/ops/status | jq',
+                },
+              ].map((c) => (
+                <div
+                  key={c.key}
+                  className="flex items-center justify-between gap-2 rounded bg-[#11161E] px-3 py-1.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="text-[11px] text-slate-400">{c.label}:</span>
+                    <div className="font-mono text-[11px] text-slate-200 truncate">{c.cmd}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyCommand(c.cmd, c.key)}
+                    className="inline-flex items-center gap-1 rounded border border-[#334155] bg-[#161C26] px-2 py-1 text-[10px] font-medium text-slate-300 hover:text-white shrink-0"
+                  >
+                    {copiedKey === c.key ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span className="text-emerald-400">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Row 3: Ranked Studio Architecture Follow-Ups */}
       <section

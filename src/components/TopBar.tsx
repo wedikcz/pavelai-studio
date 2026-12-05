@@ -14,11 +14,14 @@ interface TopBarProps {
 const TAB_TITLES: Record<WorkspaceTab, string> = {
   missions: 'Mission Control',
   studio: 'Studio & Swarm',
+  'copilot-sdk': 'Auto-RL Copilot & Open Calling SDKs',
   'policy-audit': 'Policy Audit & Routing Tree',
   'rl-harness': 'RL Harness',
   'model-plane': 'Model Plane',
+  'frontier-omni': 'Frontier Omni, Worker & API v1–v10',
   'evidence-docs': 'Evidence & Docs',
   'sandbox-trust': 'Sandbox & Trust',
+  'openant-commercial': 'OpenAnt Verifier & Commercial SaaS',
 };
 
 export const TopBar: React.FC<TopBarProps> = ({

@@ -8,12 +8,65 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   buildMissionTaskDag,
+  CAPABILITY_REGISTRY,
   evaluateCapabilityPolicy,
   inferStrategyForPrompt,
   validateUrlForSSRF,
 } from './src/engine/policyEngine.ts';
-import { computeEpisodeReward, recalculateBanditArms } from './src/engine/rlHarness.ts';
+import { buildPolicyDecisionTree } from './src/engine/policyTree.ts';
+import { buildEpisodeTimeline, computeEpisodeReward, recalculateBanditArms } from './src/engine/rlHarness.ts';
 import { runT0DeterministicCommand } from './src/engine/sandboxT0.ts';
+import { buildSwarmTopologyGraph } from './src/engine/swarmTopology.ts';
+import {
+  buildCanonicalServiceUrls,
+  buildPairingCommand,
+  resolveTrustedPublicBaseUrl,
+} from './src/engine/trustedUrl.ts';
+import {
+  FRONTIER_OMNI_MODELS,
+  getFrontierModelById,
+  type ThinkingMode,
+} from './src/engine/frontierModels.ts';
+import {
+  API_VERSION_CATALOG,
+  buildOpenApiSpec,
+  getAllApiEndpoints,
+  type ApiVersionTag,
+} from './src/engine/apiCatalog.ts';
+import {
+  dispatchWorkerTask,
+  getWorkerDispatchHistory,
+  handleMcpJsonRpc,
+  MCP_PROMPTS,
+  MCP_RESOURCES,
+  MCP_TOOLS,
+} from './src/engine/workerRouter.ts';
+import {
+  buildSdkCodeSnippet,
+  COPILOT_TOOL_REGISTRY,
+  executeAutoRlCopilotCycle,
+  OPEN_CALLING_SDKS,
+  type AutoRlPolicyMode,
+  type CopilotRunResult,
+  type OpenSdkId,
+} from './src/engine/copilotSdk.ts';
+import {
+  buildSarifReport,
+  OPENANT_SAMPLE_TARGETS,
+  runOpenAntPipeline,
+  type OpenAntLanguage,
+  type OpenAntScanResult,
+  WORKSPACE_SCAN_ALLOWLIST,
+} from './src/engine/openAntSecurity.ts';
+import { resolveSafeWorkspaceFile } from './src/engine/workspaceFs.ts';
+import {
+  checkTenantRateLimit,
+  COMMERCIAL_PLANS,
+  type CommercialPlanTier,
+  COMPETITOR_BENCHMARK_ROWS,
+  formatPrometheusMetrics,
+  peekTenantRateLimit,
+} from './src/engine/commercialEngine.ts';
 import { StudioHttpError, StudioSqliteStore } from './src/db/studioStore.ts';
 import {
   INITIAL_BANDIT_ARMS,
@@ -44,14 +97,12 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 const studioStore = new StudioSqliteStore(process.env.STUDIO_DB_PATH || ':memory:');
 
-// Generate ephemeral Ed25519 keypair for verifiable Workflow Document provenance
-const { publicKey: edPublicKey, privateKey: edPrivateKey } = crypto.generateKeyPairSync('ed25519');
-const publicKeyPem = edPublicKey.export({ type: 'spki', format: 'pem' }).toString();
-const publicKeyFingerprint = `fp:ed25519:${crypto
-  .createHash('sha256')
-  .update(publicKeyPem)
-  .digest('hex')
-  .slice(0, 16)}`;
+// Load or create durable Ed25519 keypair in SQLite system_kv for Workflow Document provenance
+const persistedKeypair = studioStore.getOrCreateEd25519Keypair();
+const edPublicKey = crypto.createPublicKey(persistedKeypair.publicKeyPem);
+const edPrivateKey = crypto.createPrivateKey(persistedKeypair.privateKeyPem);
+const publicKeyPem = persistedKeypair.publicKeyPem;
+const publicKeyFingerprint = persistedKeypair.publicKeyFingerprint;
 
 function signMarkdown(markdown: string): { artifactHash: string; signatureEd25519: string } {
   const artifactHash = `sha256:${crypto.createHash('sha256').update(markdown, 'utf8').digest('hex')}`;
@@ -86,7 +137,7 @@ const documents: WorkflowDocument[] = INITIAL_DOCUMENTS.map((doc) => {
     publicKeyFingerprint,
   };
 });
-const rlEpisodes: RLEpisode[] = structuredClone(INITIAL_RL_EPISODES);
+const rlEpisodes: RLEpisode[] = studioStore.hydrateRlEpisodes(INITIAL_RL_EPISODES);
 let banditArms: StrategyArm[] = recalculateBanditArms(INITIAL_BANDIT_ARMS, rlEpisodes);
 const modelProfiles: ModelProfile[] = structuredClone(INITIAL_MODEL_PROFILES);
 const events: WorkflowEvent[] = structuredClone(INITIAL_EVENTS);
@@ -403,8 +454,11 @@ async function finalizeMissionDocument(
     blocked: false,
   });
 
+  const episodeId = rlEpisodes.some((e) => e.id === `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`)
+    ? `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}-${crypto.randomBytes(2).toString('hex')}`
+    : `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`;
   const episode: RLEpisode = {
-    id: `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`,
+    id: episodeId,
     missionId: mission.id,
     missionTitle: doc.title,
     strategyArm: mission.strategyArm,
@@ -418,6 +472,7 @@ async function finalizeMissionDocument(
   };
   rlEpisodes.push(episode);
   banditArms = recalculateBanditArms(banditArms, rlEpisodes);
+  studioStore.saveRlEpisode(episode);
 
   mission.status = 'completed';
   mission.title = doc.title;
@@ -444,6 +499,106 @@ async function finalizeMissionDocument(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+
+  let httpRequestsTotal = 0;
+
+  interface StudioRequest extends express.Request {
+    authTenantId?: string;
+    authKeyPrefix?: string;
+    authScopes?: string[];
+  }
+
+  function resolveRequiredScopes(method: string, reqPath: string): string[] | null {
+    if (reqPath === '/api/commercial/whoami' || reqPath === '/metrics') return null;
+    if (reqPath.startsWith('/api/openant') || reqPath.startsWith('/api/v10/openant')) {
+      return method === 'GET' ? ['read', 'openant', 'worker', 'admin'] : ['openant', 'worker', 'admin'];
+    }
+    if (reqPath === '/mcp' || reqPath.startsWith('/api/v9/mcp')) {
+      return method === 'GET' ? ['read', 'mcp', 'worker', 'admin'] : ['mcp', 'worker', 'admin'];
+    }
+    if (reqPath.startsWith('/api/worker') || reqPath.startsWith('/api/v7/worker')) {
+      return method === 'GET' ? ['read', 'worker', 'mcp', 'admin'] : ['worker', 'mcp', 'admin'];
+    }
+    if (method === 'GET') {
+      return ['read', 'worker', 'mcp', 'openant', 'admin'];
+    }
+    return ['worker', 'write', 'admin'];
+  }
+
+  // Commercial API Key Verification, Scope Authorization, Rate Limiting & Usage Metering Middleware
+  app.use((req, res, next) => {
+    const p = req.path;
+    if (!p.startsWith('/api/') && !p.startsWith('/v1/') && p !== '/mcp' && p !== '/metrics') {
+      next();
+      return;
+    }
+
+    httpRequestsTotal += 1;
+
+    const sReq = req as StudioRequest;
+    const authHeader = (req.header('authorization') || '').trim();
+    const apiKeyHeader = (req.header('x-api-key') || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const suppliedKey = apiKeyHeader || (bearerToken.startsWith('pvl_') ? bearerToken : '');
+
+    let effectiveTenant =
+      (req.header('x-tenant-id') || (req.query.tenantId as string) || 'tenant-redhat-sec').trim();
+
+    if (suppliedKey) {
+      const verified = studioStore.verifyApiKey(suppliedKey);
+      if (!verified) {
+        res.status(401).json({
+          error: 'Invalid or revoked PavelAI API key.',
+          code: 'invalid_api_key',
+        });
+        return;
+      }
+      sReq.authTenantId = verified.tenantId;
+      sReq.authKeyPrefix = verified.keyPrefix;
+      sReq.authScopes = verified.scopes;
+      effectiveTenant = verified.tenantId;
+      res.setHeader('X-Authenticated-Key-Prefix', verified.keyPrefix);
+      res.setHeader('X-Tenant-Id', verified.tenantId);
+
+      const requiredScopes = resolveRequiredScopes(req.method, p);
+      if (requiredScopes && !requiredScopes.some((sc) => verified.scopes.includes(sc))) {
+        res.status(403).json({
+          error: `API key scope(s) [${verified.scopes.join(', ')}] lack required permission (${requiredScopes.join(' | ')}) for ${req.method} ${p}.`,
+          code: 'insufficient_scope',
+          requiredScopes,
+          grantedScopes: verified.scopes,
+        });
+        return;
+      }
+    }
+
+    if (p !== '/metrics' && (req.method === 'POST' || p.startsWith('/api/v10/') || p === '/mcp')) {
+      try {
+        const plan = studioStore.getTenantPlan(effectiveTenant);
+        const rl = checkTenantRateLimit(effectiveTenant, plan.rpm_limit);
+        res.setHeader('X-RateLimit-Limit', String(rl.limitRpm));
+        res.setHeader('X-RateLimit-Remaining', String(rl.remaining));
+        res.setHeader('X-RateLimit-Reset', String(rl.resetSeconds));
+        if (!rl.allowed) {
+          res.status(429).json({
+            error: `Tenant "${effectiveTenant}" exceeded ${rl.limitRpm} RPM commercial limit. Retry in ${rl.resetSeconds}s.`,
+            code: 'rate_limit_exceeded',
+            retryAfterSeconds: rl.resetSeconds,
+          });
+          return;
+        }
+        if (req.method === 'POST') {
+          studioStore.recordUsage(effectiveTenant, { requests: 1, tokens: 320 });
+        }
+      } catch {
+        // Ignore unknown tenant fallback during synthetic probes
+      }
+    }
+
+    next();
+  });
 
   app.get('/api/state', (_req, res) => {
     res.json({
@@ -677,8 +832,13 @@ async function startServer() {
         humanApproved: false,
         blocked: true,
       });
+      const deniedEpId = rlEpisodes.some(
+        (e) => e.id === `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`
+      )
+        ? `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}-${crypto.randomBytes(2).toString('hex')}`
+        : `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`;
       const episode: RLEpisode = {
-        id: `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`,
+        id: deniedEpId,
         missionId: mission.id,
         missionTitle: mission.title,
         strategyArm: mission.strategyArm,
@@ -692,6 +852,7 @@ async function startServer() {
       };
       rlEpisodes.push(episode);
       banditArms = recalculateBanditArms(banditArms, rlEpisodes);
+      studioStore.saveRlEpisode(episode, getTenantId(req));
 
       emitEvent(mission.id, 'approval.resolved', 'Operator denied approval gate', {
         mission,
@@ -826,8 +987,13 @@ async function startServer() {
       humanApproved: true,
       blocked: false,
     });
+    const evalEpId = rlEpisodes.some(
+      (e) => e.id === `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`
+    )
+      ? `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}-${crypto.randomBytes(2).toString('hex')}`
+      : `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`;
     const episode: RLEpisode = {
-      id: `ep-${String(rlEpisodes.length + 1).padStart(3, '0')}`,
+      id: evalEpId,
       missionId: 'eval-golden',
       missionTitle: `Golden Suite Eval (${bestArm.id})`,
       strategyArm: bestArm.id,
@@ -841,6 +1007,7 @@ async function startServer() {
     };
     rlEpisodes.push(episode);
     banditArms = recalculateBanditArms(banditArms, rlEpisodes);
+    studioStore.saveRlEpisode(episode, getTenantId(_req));
     emitEvent('eval-golden', 'rl.episode', `Golden eval passed on ${bestArm.id} (reward=${reward})`, {
       episode,
       banditArms,
@@ -908,8 +1075,12 @@ async function startServer() {
   });
 
   // Studio SQLite Layer (Swarm Runtime, Tenant Scoping, 409 Guards, Session Lifecycle)
-  const getTenantId = (req: express.Request): string =>
-    (req.header('x-tenant-id') || (req.query.tenantId as string) || 'tenant-redhat-sec').trim();
+  // Authenticated API keys strictly pin tenant scope so forged X-Tenant-Id headers cannot cross tenants.
+  const getTenantId = (req: express.Request): string => {
+    const sReq = req as StudioRequest;
+    if (sReq.authTenantId) return sReq.authTenantId;
+    return (req.header('x-tenant-id') || (req.query.tenantId as string) || 'tenant-redhat-sec').trim();
+  };
 
   const handleStudioError = (res: express.Response, err: unknown) => {
     if (err instanceof StudioHttpError) {
@@ -1010,6 +1181,23 @@ async function startServer() {
   app.post('/api/studio/handoff', (req, res) => {
     try {
       const tenantId = getTenantId(req);
+      const idempotencyKey = (req.header('x-idempotency-key') || '').trim();
+      if (idempotencyKey) {
+        const cached = studioStore.getIdempotentResponse<{ run: unknown }>(tenantId, idempotencyKey);
+        if (cached) {
+          if (cached.endpoint !== '/api/studio/handoff') {
+            throw new StudioHttpError(
+              `Idempotency key "${idempotencyKey}" is already bound to "${cached.endpoint}".`,
+              409,
+              'idempotency_endpoint_mismatch'
+            );
+          }
+          res.setHeader('X-Idempotent-Replay', 'true');
+          res.status(cached.statusCode).json(cached.body);
+          return;
+        }
+      }
+
       const body = req.body as {
         swarmId?: string;
         objective?: string;
@@ -1020,21 +1208,77 @@ async function startServer() {
         objective: body.objective ?? '',
         simulateFailure: Boolean(body.simulateFailure),
       });
+      const responseBody = { run };
+      if (idempotencyKey) {
+        studioStore.saveIdempotentResponse(tenantId, idempotencyKey, '/api/studio/handoff', 201, responseBody);
+      }
       emitEvent(
         'studio-system',
         'pty.line',
         `[handoff] run=${run.id} status=${run.status} steps=${run.steps.length} (${tenantId})`
       );
-      res.status(201).json({ run });
+      res.status(201).json(responseBody);
     } catch (err) {
       handleStudioError(res, err);
     }
   });
 
-  // OpenAI-compatible Gateway with Pre-Stream Project Grounding
+  // Cluster & Storage Ops API
+  app.get('/api/ops/status', (_req, res) => {
+    try {
+      const metrics = studioStore.getStorageMetrics();
+      const mem = process.memoryUsage();
+      res.json({
+        ok: true,
+        nodeEnv: process.env.NODE_ENV || 'development',
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        uptimeSeconds: Math.floor(process.uptime()),
+        memory: {
+          rssMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+          heapUsedMb: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
+          heapTotalMb: Number((mem.heapTotal / 1024 / 1024).toFixed(1)),
+        },
+        storage: {
+          path: process.env.STUDIO_DB_PATH || ':memory:',
+          isPersistent: Boolean(process.env.STUDIO_DB_PATH && process.env.STUDIO_DB_PATH !== ':memory:'),
+          metrics,
+        },
+        security: {
+          ed25519Fingerprint: publicKeyFingerprint,
+          foreignKeys: metrics.foreignKeysEnforced,
+          hasGeminiKey: hasLiveGeminiKey(),
+        },
+        ociRecommendation: {
+          shape: 'VM.Standard.A1.Flex (Ampere ARM64)',
+          ocpu: '2-4 OCPU',
+          ram: '12-24 GB RAM',
+          ports: [80, 443, 3000],
+          tunnelType: 'Cloudflare Tunnel (Zero Ingress) or Caddy Auto-HTTPS',
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Ops status query failed' });
+    }
+  });
+
+  app.get('/api/ops/backup', (_req, res) => {
+    try {
+      const snapshot = studioStore.exportBackupSnapshot();
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', `attachment; filename="pavelai-backup-${Date.now()}.json"`);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Backup export failed' });
+    }
+  });
+
+  // OpenAI-compatible Gateway with Pre-Stream Project Grounding & Idempotency
   app.post('/v1/chat/completions', async (req, res) => {
     const tenantId = getTenantId(req);
     const projectId = (req.header('x-project-id') || '').trim() || undefined;
+    const idempotencyKey = (req.header('x-idempotency-key') || '').trim();
     const body = req.body as {
       model?: string;
       stream?: boolean;
@@ -1044,6 +1288,22 @@ async function startServer() {
     if (!Array.isArray(body.messages) || body.messages.length === 0) {
       res.status(400).json({ error: 'Field "messages" must be a non-empty array.' });
       return;
+    }
+
+    if (!body.stream && idempotencyKey) {
+      const cached = studioStore.getIdempotentResponse<Record<string, unknown>>(tenantId, idempotencyKey);
+      if (cached) {
+        if (cached.endpoint !== '/v1/chat/completions') {
+          res.status(409).json({
+            error: `Idempotency key "${idempotencyKey}" is already bound to "${cached.endpoint}".`,
+            code: 'idempotency_endpoint_mismatch',
+          });
+          return;
+        }
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.statusCode).json({ ...cached.body, pavelai_idempotent_replay: true });
+        return;
+      }
     }
 
     // Step 1: Resolve project grounding BEFORE opening SSE stream
@@ -1103,12 +1363,13 @@ async function startServer() {
     );
 
     if (!body.stream) {
-      res.json({
+      const responsePayload = {
         id: `chatcmpl-${crypto.randomBytes(4).toString('hex')}`,
         object: 'chat.completion',
         model,
         pavelai_grounding: groundingSources,
         pavelai_grounding_ms: groundingMs,
+        pavelai_idempotent_replay: false,
         choices: [
           {
             index: 0,
@@ -1116,7 +1377,11 @@ async function startServer() {
             finish_reason: 'stop',
           },
         ],
-      });
+      };
+      if (idempotencyKey) {
+        studioStore.saveIdempotentResponse(tenantId, idempotencyKey, '/v1/chat/completions', 200, responsePayload);
+      }
+      res.json(responsePayload);
       return;
     }
 
@@ -1157,6 +1422,967 @@ async function startServer() {
     );
     res.write('data: [DONE]\n\n');
     res.end();
+  });
+
+  // ============================================================================
+  // Trusted Origin, OpenAPI 3.1, Universal Worker, MCP Server, Frontier & v1-v10
+  // ============================================================================
+
+  const getTrustedOrigin = () =>
+    resolveTrustedPublicBaseUrl({
+      PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+      APP_URL: process.env.APP_URL,
+      PORT,
+    });
+
+  const getWorkerCtx = () => ({
+    studioStore,
+    rlEpisodes,
+    banditArms,
+    env: {
+      PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+      APP_URL: process.env.APP_URL,
+      PORT,
+    },
+    publicKeyFingerprint,
+    resolveWorkspaceFile: resolveSafeWorkspaceFile,
+  });
+
+  // Canonical OpenAPI 3.1.0 Spec (always uses single trusted origin, never Host header)
+  const serveOpenApi = (_req: express.Request, res: express.Response) => {
+    res.json(buildOpenApiSpec(getTrustedOrigin()));
+  };
+  app.get('/api/openapi.json', serveOpenApi);
+  app.get('/openapi.json', serveOpenApi);
+  app.get('/api/v6/spec', serveOpenApi);
+
+  // Complete MCP 2024-11-05 Server (Discovery + JSON-RPC 2.0 via Universal Worker)
+  app.get('/mcp', (req, res) => {
+    const trusted = getTrustedOrigin();
+    const tenantId = getTenantId(req);
+    res.json({
+      protocol: 'mcp',
+      protocolVersion: '2024-11-05',
+      transport: 'streamable-http',
+      trustedBaseUrl: trusted.baseUrl,
+      mcpUrl: buildCanonicalServiceUrls(trusted.baseUrl).mcpUrl,
+      tenantId,
+      tools: MCP_TOOLS,
+      resources: MCP_RESOURCES,
+      prompts: MCP_PROMPTS,
+    });
+  });
+
+  app.post('/mcp', (req, res) => {
+    const tenantId = getTenantId(req);
+    const rpcOutcome = handleMcpJsonRpc(req.body ?? {}, tenantId, getWorkerCtx());
+    if (req.body?.method === 'tools/call') {
+      emitEvent(
+        'studio-system',
+        'pty.line',
+        `[mcp-worker] method=tools/call tool=${String(req.body?.params?.name || 'unknown')} tenant=${tenantId}`
+      );
+    }
+    res.status(rpcOutcome.status).json(rpcOutcome.payload);
+  });
+
+  // Universal Worker Router endpoints (also mounted at v7)
+  app.get('/api/worker/routes', (_req, res) => {
+    res.json({
+      planes: [
+        'netops-sec',
+        'code-synthesis',
+        'rl-bandit',
+        'policy-ssrf',
+        'studio-swarm',
+        'frontier-reasoning',
+        'doc-provenance',
+        'api-discovery',
+      ],
+      mcpTools: MCP_TOOLS.map((t) => ({ name: t.name, plane: t.plane, description: t.description })),
+      recentDispatches: getWorkerDispatchHistory(20),
+    });
+  });
+  app.get('/api/v7/worker/routes', (_req, res) => {
+    res.json({
+      version: 'v7',
+      planes: [
+        'netops-sec',
+        'code-synthesis',
+        'rl-bandit',
+        'policy-ssrf',
+        'studio-swarm',
+        'frontier-reasoning',
+        'doc-provenance',
+        'api-discovery',
+      ],
+      mcpTools: MCP_TOOLS.map((t) => ({ name: t.name, plane: t.plane, description: t.description })),
+      recentDispatches: getWorkerDispatchHistory(20),
+    });
+  });
+
+  const handleWorkerDispatch = (req: express.Request, res: express.Response) => {
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as {
+      objective?: string;
+      toolName?: string;
+      arguments?: Record<string, unknown>;
+      preferredModelId?: string;
+      thinkingMode?: ThinkingMode;
+      source?: 'api' | 'mcp' | 'frontier-ui' | 'ship-v10';
+    };
+
+    if (!body.objective?.trim() && !body.toolName?.trim()) {
+      res.status(400).json({ error: 'Provide either "objective" or "toolName" for Worker routing.' });
+      return;
+    }
+
+    const result = dispatchWorkerTask(
+      {
+        objective: body.objective,
+        toolName: body.toolName,
+        arguments: body.arguments,
+        preferredModelId: body.preferredModelId,
+        thinkingMode: body.thinkingMode,
+        tenantId,
+        source: body.source || 'api',
+      },
+      getWorkerCtx()
+    );
+
+    emitEvent(
+      'studio-system',
+      'pty.line',
+      `[worker] ${result.dispatchId} model=${result.selectedModel.id} tool=${result.executedTool} status=${result.statusCode}`
+    );
+
+    res.status(result.statusCode).json(result);
+  };
+  app.post('/api/worker/dispatch', handleWorkerDispatch);
+  app.post('/api/v7/worker/dispatch', handleWorkerDispatch);
+
+  // Frontier Omni-Intelligent Model Plane (v8 + /api/frontier/*)
+  const serveFrontierModels = (_req: express.Request, res: express.Response) => {
+    res.json({
+      models: FRONTIER_OMNI_MODELS,
+      hasGeminiKey: hasLiveGeminiKey(),
+      workerRouted: true,
+    });
+  };
+  app.get('/api/frontier/models', serveFrontierModels);
+  app.get('/api/v8/frontier/models', serveFrontierModels);
+
+  const handleFrontierInvoke = async (req: express.Request, res: express.Response) => {
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as {
+      modelId?: string;
+      thinkingMode?: ThinkingMode;
+      prompt?: string;
+      targetUrl?: string;
+      executionMode?: 'worker-deterministic' | 'gemini-live';
+      command?: string;
+    };
+
+    const prompt = (body.prompt || '').trim();
+    if (!prompt) {
+      res.status(400).json({ error: 'Prompt is required.' });
+      return;
+    }
+
+    const modelSpec = getFrontierModelById((body.modelId || '').trim());
+    if (!modelSpec) {
+      res.status(404).json({ error: `Unknown Frontier Omni model "${body.modelId}".` });
+      return;
+    }
+
+    // Step 1: Always route through the Universal Worker first for SSRF/policy/intent telemetry
+    const workerDispatch = dispatchWorkerTask(
+      {
+        objective: prompt,
+        toolName: body.command ? 'frontier_reason' : 'worker_route',
+        preferredModelId: modelSpec.id,
+        thinkingMode: body.thinkingMode,
+        arguments: {
+          objective: prompt,
+          modelId: modelSpec.id,
+          targetUrl: body.targetUrl,
+          command: body.command,
+        },
+        tenantId,
+        source: 'frontier-ui',
+      },
+      getWorkerCtx()
+    );
+
+    if (!workerDispatch.allowed) {
+      res.status(workerDispatch.statusCode).json({
+        ...workerDispatch,
+        executionMode: body.executionMode || 'worker-deterministic',
+      });
+      return;
+    }
+
+    // Step 2: Optional real Gemini 4 Hydrogen / Neon server-side invocation via @google/genai
+    if (body.executionMode === 'gemini-live') {
+      const apiModel = modelSpec.geminiApiModelId || 'gemini-4-hydrogen';
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        res.status(502).json({
+          error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+          workerDispatch,
+        });
+        return;
+      }
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const gemRes = await ai.models.generateContent({
+          model: apiModel,
+          contents: `Role Profile: ${modelSpec.displayName} (${modelSpec.architecture})
+Thinking Mode: ${workerDispatch.thinkingMode}
+Specialty Plane: ${workerDispatch.plane}
+
+Task: ${prompt}`,
+        });
+        const liveText = (gemRes.text ?? '').trim();
+        res.json({
+          ...workerDispatch,
+          executionMode: 'gemini-live',
+          liveGeminiModel: apiModel,
+          liveOutputMarkdown: liveText,
+        });
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gemini API call failed.';
+        res.status(502).json({
+          error: msg,
+          workerDispatch,
+        });
+        return;
+      }
+    }
+
+    res.json({
+      ...workerDispatch,
+      executionMode: 'worker-deterministic',
+    });
+  };
+  app.post('/api/frontier/invoke', handleFrontierInvoke);
+  app.post('/api/v8/frontier/invoke', handleFrontierInvoke);
+
+  // Embedded Read-Only API v1 -> v10 & Canonical Pairing (Trusted Origin, Zero Host Trust)
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      version: 'v1',
+      ok: true,
+      service: 'pavelai-studio',
+      publicKeyFingerprint,
+      openaiGatewayIntact: true,
+    });
+  });
+
+  app.get('/api/v1/models', (_req, res) => {
+    res.json({ version: 'v1', models: modelProfiles });
+  });
+
+  app.get('/api/v2/policy/contracts', (_req, res) => {
+    res.json({ version: 'v2', contracts: Object.values(CAPABILITY_REGISTRY) });
+  });
+
+  app.get('/api/v2/policy/tree', (req, res) => {
+    const capability = (typeof req.query.capability === 'string' && req.query.capability.trim()) || 'web.crawl';
+    const targetUrl = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : undefined;
+    const hasScopeAuthorization = req.query.hasScopeAuthorization === 'true';
+    const tree = buildPolicyDecisionTree({
+      capability,
+      targetUrl,
+      hasScopeAuthorization,
+      promptComplexity: 'high',
+    });
+    res.json({ version: 'v2', tree });
+  });
+
+  app.post('/api/v2/ssrf/validate', (req, res) => {
+    const tenantId = getTenantId(req);
+    const targetUrl = ((req.body as { targetUrl?: string })?.targetUrl || '').trim();
+    if (!targetUrl) {
+      res.status(400).json({ error: 'Field "targetUrl" is required.' });
+      return;
+    }
+    const result = dispatchWorkerTask(
+      {
+        toolName: 'ssrf_validate',
+        arguments: { targetUrl },
+        objective: `SSRF check ${targetUrl}`,
+        tenantId,
+        source: 'api',
+      },
+      getWorkerCtx()
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get('/api/v3/rl/arms', (_req, res) => {
+    res.json({ version: 'v3', banditArms });
+  });
+
+  app.get('/api/v3/rl/episodes', (_req, res) => {
+    res.json({ version: 'v3', episodes: rlEpisodes });
+  });
+
+  app.get('/api/v3/rl/episodes/:id/timeline', (req, res) => {
+    const ep = rlEpisodes.find((e) => e.id === req.params.id);
+    if (!ep) {
+      res.status(404).json({ error: `RL episode "${req.params.id}" not found.` });
+      return;
+    }
+    res.json({ version: 'v3', episode: ep, steps: buildEpisodeTimeline(ep) });
+  });
+
+  app.post('/api/v3/rl/sandbox', (req, res) => {
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = dispatchWorkerTask(
+      {
+        toolName: 'rl_evaluate_offline',
+        arguments: body,
+        objective: 'Offline RL scenario sandbox evaluation via v3',
+        tenantId,
+        source: 'api',
+      },
+      getWorkerCtx()
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get('/api/v4/studio/overview', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      res.json({ version: 'v4', ...studioStore.getOverview(tenantId) });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  app.get('/api/v4/studio/topology', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      const overview = studioStore.getOverview(tenantId);
+      res.json({
+        version: 'v4',
+        topology: buildSwarmTopologyGraph({
+          swarms: overview.swarms,
+          agents: overview.agents,
+          workflowRuns: overview.workflowRuns,
+        }),
+      });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  app.post('/api/v4/studio/handoff', (req, res) => {
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as { swarmId?: string; objective?: string; simulateFailure?: boolean };
+    const result = dispatchWorkerTask(
+      {
+        toolName: 'studio_handoff',
+        objective: body.objective || 'Swarm documentation handoff',
+        arguments: body,
+        tenantId,
+        source: 'api',
+      },
+      getWorkerCtx()
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get('/api/v5/docs', (_req, res) => {
+    res.json({ version: 'v5', documents, evidenceClaims, publicKeyFingerprint });
+  });
+
+  app.get('/api/v5/missions', (_req, res) => {
+    res.json({ version: 'v5', missions });
+  });
+
+  app.post('/api/v5/sessions/:id/transition', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      const nextStatus = (req.body as { status?: 'active' | 'paused' | 'completed' | 'expired' }).status;
+      if (!nextStatus) {
+        res.status(400).json({ error: 'Target session status is required.' });
+        return;
+      }
+      const session = studioStore.transitionSession(tenantId, req.params.id, nextStatus);
+      res.json({ version: 'v5', session });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  // v6: Unified Read-Only Hub & Trusted Public Origin Pairing
+  app.get('/api/v6/meta', (_req, res) => {
+    const trusted = getTrustedOrigin();
+    const urls = buildCanonicalServiceUrls(trusted.baseUrl);
+    res.json({
+      version: 'v6',
+      product: 'PavelAI Studio',
+      specDoc: 'docs/API_V6.md',
+      base_url: trusted.baseUrl,
+      trustedOrigin: trusted,
+      urls,
+      supportedVersions: API_VERSION_CATALOG.map((v) => ({
+        version: v.version,
+        codename: v.codename,
+        stability: v.stability,
+        endpointCount: v.endpoints.length,
+      })),
+      endpoints: getAllApiEndpoints('all'),
+      workerRouted: true,
+    });
+  });
+
+  app.get('/api/v6/health', (_req, res) => {
+    const trusted = getTrustedOrigin();
+    const metrics = studioStore.getStorageMetrics();
+    res.json({
+      version: 'v6',
+      ok: true,
+      readOnly: true,
+      trustedBaseUrl: trusted.baseUrl,
+      trustedSource: trusted.source,
+      sqliteForeignKeys: metrics.foreignKeysEnforced,
+      hasGeminiKey: hasLiveGeminiKey(),
+      publicKeyFingerprint,
+      mcpToolsCount: MCP_TOOLS.length,
+      frontierModelsCount: FRONTIER_OMNI_MODELS.length,
+    });
+  });
+
+  app.get('/api/v6/pair', (req, res) => {
+    const trusted = getTrustedOrigin();
+    const tenantId = getTenantId(req);
+    const urls = buildCanonicalServiceUrls(trusted.baseUrl);
+    const apiVersion = req.query.api === 'v10' ? 'v10' : 'v6';
+    const pairing = buildPairingCommand(trusted.baseUrl, tenantId, apiVersion);
+    res.json({
+      version: 'v6',
+      tenantId,
+      base_url: trusted.baseUrl,
+      trustedOrigin: trusted,
+      urls,
+      pairing,
+    });
+  });
+
+  app.get('/api/v6/state', (req, res) => {
+    const tenantId = getTenantId(req);
+    const trusted = getTrustedOrigin();
+    res.json({
+      version: 'v6',
+      readOnly: true,
+      base_url: trusted.baseUrl,
+      missionsCount: missions.length,
+      documentsCount: documents.length,
+      rlEpisodesCount: rlEpisodes.length,
+      studioOverview: studioStore.getOverview(tenantId),
+      frontierModels: FRONTIER_OMNI_MODELS.map((m) => ({
+        id: m.id,
+        displayName: m.displayName,
+        specialtyPlane: m.specialtyPlane,
+        contextWindow: m.contextWindow,
+      })),
+    });
+  });
+
+  // v9: OCI Ops & MCP Discovery
+  app.get('/api/v9/ops/status', (_req, res) => {
+    const trusted = getTrustedOrigin();
+    const metrics = studioStore.getStorageMetrics();
+    res.json({
+      version: 'v9',
+      ok: true,
+      base_url: trusted.baseUrl,
+      trustedOrigin: trusted,
+      uptimeSeconds: Math.floor(process.uptime()),
+      storageMetrics: metrics,
+      hasGeminiKey: hasLiveGeminiKey(),
+    });
+  });
+
+  app.get('/api/v9/mcp/tools', (_req, res) => {
+    res.json({
+      version: 'v9',
+      protocolVersion: '2024-11-05',
+      tools: MCP_TOOLS,
+      resources: MCP_RESOURCES,
+      prompts: MCP_PROMPTS,
+    });
+  });
+
+  // v10: All-in-One Autonomous Ship Manifest & Execution
+  app.get('/api/v10/manifest', (req, res) => {
+    const trusted = getTrustedOrigin();
+    const tenantId = getTenantId(req);
+    const verParam = typeof req.query.version === 'string' ? (req.query.version as ApiVersionTag) : 'all';
+    res.json({
+      version: 'v10',
+      codename: 'All-in-One Autonomous Ship',
+      base_url: trusted.baseUrl,
+      trustedOrigin: trusted,
+      urls: buildCanonicalServiceUrls(trusted.baseUrl),
+      pairing: buildPairingCommand(trusted.baseUrl, tenantId, 'v10'),
+      apiVersions: API_VERSION_CATALOG,
+      endpoints: getAllApiEndpoints(verParam === ('all' as ApiVersionTag) ? 'all' : verParam),
+      frontierModels: FRONTIER_OMNI_MODELS,
+      mcpTools: MCP_TOOLS,
+      workerDispatchesRecent: getWorkerDispatchHistory(10),
+    });
+  });
+
+  app.post('/api/v10/ship/execute', (req, res) => {
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as {
+      objective?: string;
+      modelId?: string;
+      thinkingMode?: ThinkingMode;
+      targetUrl?: string;
+    };
+    const objective = (body.objective || '').trim();
+    if (!objective) {
+      res.status(400).json({ error: 'Field "objective" is required for v10 autonomous execution.' });
+      return;
+    }
+
+    const result = dispatchWorkerTask(
+      {
+        objective,
+        preferredModelId: body.modelId,
+        thinkingMode: body.thinkingMode || 'NetITHackAIOps',
+        arguments: {
+          objective,
+          modelId: body.modelId,
+          targetUrl: body.targetUrl,
+        },
+        tenantId,
+        source: 'ship-v10',
+      },
+      getWorkerCtx()
+    );
+    emitEvent(
+      'studio-system',
+      'pty.line',
+      `[ship-v10] dispatch=${result.dispatchId} model=${result.selectedModel.id} plane=${result.plane}`
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  // ============================================================================
+  // Auto-RL Generative Copilot Studio & Open Generative Calling SDKs
+  // ============================================================================
+  const copilotRuns: CopilotRunResult[] = [];
+
+  app.get('/api/copilot/state', (_req, res) => {
+    const trusted = getTrustedOrigin();
+    res.json({
+      trustedBaseUrl: trusted.baseUrl,
+      trustedSource: trusted.source,
+      sdks: OPEN_CALLING_SDKS,
+      tools: COPILOT_TOOL_REGISTRY,
+      frontierModels: FRONTIER_OMNI_MODELS,
+      banditArms,
+      episodesCount: rlEpisodes.length,
+      hasGeminiKey: hasLiveGeminiKey(),
+      recentRuns: copilotRuns.slice(0, 12),
+    });
+  });
+
+  app.post('/api/copilot/snippet', (req, res) => {
+    const trusted = getTrustedOrigin();
+    const tenantId = getTenantId(req);
+    const body = (req.body ?? {}) as {
+      sdkId?: OpenSdkId;
+      projectId?: string;
+      modelId?: string;
+      prompt?: string;
+      enabledTools?: string[];
+      includeToolSchemas?: boolean;
+      includeIdempotencyKey?: boolean;
+      stream?: boolean;
+    };
+    const modelSpec = getFrontierModelById((body.modelId || 'gemini-4-hydrogen').trim()) ?? FRONTIER_OMNI_MODELS[2];
+    const code = buildSdkCodeSnippet({
+      sdkId: body.sdkId ?? 'google-genai-ts',
+      baseUrl: trusted.baseUrl,
+      tenantId,
+      projectId: body.projectId,
+      modelId: modelSpec.id,
+      prompt: body.prompt || 'Audit RFC1918 egress rules and generate signed workflow checklist.',
+      enabledTools: Array.isArray(body.enabledTools) ? body.enabledTools : ['ssrf_validate', 'policy_audit'],
+      includeToolSchemas: body.includeToolSchemas !== false,
+      includeIdempotencyKey: body.includeIdempotencyKey !== false,
+      stream: Boolean(body.stream),
+    });
+    res.json({ code, trustedBaseUrl: trusted.baseUrl });
+  });
+
+  const handleCopilotRun = async (req: express.Request, res: express.Response) => {
+    const tenantId = getTenantId(req);
+    const projectId = (req.header('x-project-id') || '').trim() || undefined;
+    const body = (req.body ?? {}) as {
+      prompt?: string;
+      sdkId?: OpenSdkId;
+      policyMode?: AutoRlPolicyMode;
+      preferredModelId?: string;
+      enabledTools?: string[];
+      targetUrl?: string;
+      thinkingMode?: ThinkingMode;
+      executionMode?: 'auto-rl-worker' | 'gemini-live';
+    };
+
+    const prompt = (body.prompt || '').trim();
+    if (!prompt) {
+      res.status(400).json({ error: 'Copilot prompt cannot be empty.' });
+      return;
+    }
+
+    const preferredModel = body.preferredModelId ? getFrontierModelById(body.preferredModelId) : undefined;
+    if (body.preferredModelId && !preferredModel) {
+      res.status(404).json({ error: `Unknown Frontier model "${body.preferredModelId}".` });
+      return;
+    }
+
+    let liveGeminiText: string | undefined;
+    let liveToolNamesFromGemini: string[] | undefined;
+
+    if (body.executionMode === 'gemini-live') {
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        res.status(502).json({ error: 'GEMINI_API_KEY is not configured in Settings > Secrets.' });
+        return;
+      }
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const activeTools = COPILOT_TOOL_REGISTRY.filter(
+          (t) => !body.enabledTools?.length || body.enabledTools.includes(t.name)
+        );
+        const targetGeminiModel = preferredModel?.geminiApiModelId || 'gemini-4-hydrogen';
+        const gemRes = await ai.models.generateContent({
+          model: targetGeminiModel,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are PavelAI Studio Auto-RL Copilot. Call the safest matching verification tools or produce concise technical synthesis.',
+            tools: [
+              {
+                functionDeclarations: activeTools.map((t) => ({
+                  name: t.name,
+                  description: t.description,
+                  parametersJsonSchema: t.parameters,
+                })),
+              },
+            ],
+          },
+        });
+        liveGeminiText = (gemRes.text ?? '').trim() || undefined;
+        const calls = gemRes.functionCalls ?? [];
+        if (calls.length > 0) {
+          liveToolNamesFromGemini = calls.map((c) => c.name).filter((n): n is string => Boolean(n));
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Live Gemini function calling failed.';
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+
+    const cycleResult = executeAutoRlCopilotCycle(
+      {
+        prompt,
+        sdkId: body.sdkId ?? 'google-genai-ts',
+        policyMode: body.policyMode ?? 'auto-ucb1',
+        preferredModelId: preferredModel?.id,
+        enabledTools:
+          liveToolNamesFromGemini && liveToolNamesFromGemini.length > 0
+            ? liveToolNamesFromGemini
+            : body.enabledTools,
+        targetUrl: body.targetUrl,
+        tenantId,
+        projectId,
+        thinkingMode: body.thinkingMode,
+      },
+      {
+        studioStore,
+        rlEpisodes,
+        banditArms,
+        env: {
+          PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+          APP_URL: process.env.APP_URL,
+          PORT,
+        },
+        publicKeyFingerprint,
+      }
+    );
+
+    if (liveGeminiText) {
+      cycleResult.finalSynthesisMarkdown = `${liveGeminiText}\n\n---\n${cycleResult.finalSynthesisMarkdown}`;
+    }
+
+    // Commit RL episode & recalculated UCB1 arms into live platform state + SQLite persistence
+    rlEpisodes.push(cycleResult.autoRl.episode);
+    banditArms = cycleResult.autoRl.updatedArms;
+    studioStore.saveRlEpisode(cycleResult.autoRl.episode, tenantId);
+    copilotRuns.unshift(cycleResult);
+    if (copilotRuns.length > 25) copilotRuns.pop();
+
+    emitEvent(
+      'studio-system',
+      'rl.episode',
+      `[auto-rl-copilot] ${cycleResult.runId} arm=${cycleResult.autoRl.selectedArm} reward=${cycleResult.autoRl.episode.reward.toFixed(3)}`,
+      {
+        episode: cycleResult.autoRl.episode,
+        banditArms,
+      }
+    );
+    emitEvent(
+      'studio-system',
+      'pty.line',
+      `[copilot-sdk] sdk=${cycleResult.generatedSdkId} tools=${cycleResult.toolCalls.length} reward=${cycleResult.autoRl.episode.reward.toFixed(3)}`
+    );
+
+    res.json({
+      ...cycleResult,
+      executionMode: body.executionMode || 'auto-rl-worker',
+    });
+  };
+  app.post('/api/copilot/run', handleCopilotRun);
+  app.post('/api/v10/copilot/run', handleCopilotRun);
+
+  // ============================================================================
+  // OpenAnt 3-Stage Autonomous Verifier, Commercial SaaS, Benchmark & /metrics
+  // ============================================================================
+  const openAntScanCache = new Map<string, { tenantId: string; scan: OpenAntScanResult }>();
+
+  app.get('/api/openant/workspace-files', (_req, res) => {
+    res.json({
+      allowlist: WORKSPACE_SCAN_ALLOWLIST,
+      presets: OPENANT_SAMPLE_TARGETS,
+    });
+  });
+
+  const handleOpenAntScan = (req: express.Request, res: express.Response) => {
+    try {
+      const tenantId = getTenantId(req);
+      const body = (req.body ?? {}) as {
+        sourceCode?: string;
+        targetName?: string;
+        language?: OpenAntLanguage;
+        workspaceFilePath?: string;
+      };
+
+      let codeToScan = typeof body.sourceCode === 'string' ? body.sourceCode : '';
+      let targetName = (body.targetName || 'snippet.ts').trim() || 'snippet.ts';
+      let language = body.language;
+
+      if (body.workspaceFilePath && body.workspaceFilePath.trim()) {
+        const resolved = resolveSafeWorkspaceFile(body.workspaceFilePath.trim());
+        if (!resolved.allowed || !resolved.content) {
+          res.status(403).json({
+            error: resolved.reason || 'Workspace path denied by security confinement policy.',
+            code: 'workspace_path_forbidden',
+          });
+          return;
+        }
+        codeToScan = resolved.content;
+        targetName = resolved.relPath || targetName;
+        language = resolved.language || language;
+      }
+
+      if (!codeToScan.trim()) {
+        res.status(400).json({ error: 'Provide sourceCode or select an allowlisted workspaceFilePath.' });
+        return;
+      }
+
+      const scan = runOpenAntPipeline({
+        sourceCode: codeToScan,
+        targetName,
+        language,
+      });
+      openAntScanCache.set(scan.scanId, { tenantId, scan });
+      studioStore.saveOpenAntScan(tenantId, {
+        scanId: scan.scanId,
+        targetName: scan.targetName,
+        language: scan.language,
+        stage1Candidates: scan.metrics.stage1Candidates,
+        confirmedExploitable: scan.metrics.confirmedExploitable,
+        mitigatedFalsePositives: scan.metrics.mitigatedFalsePositives,
+        fpReductionPct: scan.metrics.fpReductionPct,
+        fullReport: scan,
+        createdAt: scan.timestamp,
+      });
+
+      emitEvent(
+        'studio-system',
+        'pty.line',
+        `[openant] scan=${scan.scanId} target=${scan.targetName} stage1=${scan.metrics.stage1Candidates} confirmed=${scan.metrics.confirmedExploitable} eliminated_fp=${scan.metrics.mitigatedFalsePositives}`
+      );
+      res.json(scan);
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  };
+  app.post('/api/openant/scan', handleOpenAntScan);
+  app.post('/api/v10/openant/scan', handleOpenAntScan);
+
+  app.get('/api/openant/scans/:id/sarif', (req, res) => {
+    const tenantId = getTenantId(req);
+    const cached = openAntScanCache.get(req.params.id);
+    if (cached && cached.tenantId === tenantId) {
+      res.setHeader('Content-Type', 'application/sarif+json; charset=utf-8');
+      res.json(cached.scan.sarifReport);
+      return;
+    }
+    const stored = studioStore.getOpenAntScan(tenantId, req.params.id);
+    if (!stored) {
+      res.status(404).json({ error: `OpenAnt scan "${req.params.id}" not found.` });
+      return;
+    }
+    const reportObj = stored.report as unknown as OpenAntScanResult;
+    const sarif =
+      reportObj.sarifReport ||
+      buildSarifReport({
+        scanId: reportObj.scanId,
+        targetName: reportObj.targetName,
+        language: reportObj.language,
+        findings: reportObj.findings || [],
+      });
+    res.setHeader('Content-Type', 'application/sarif+json; charset=utf-8');
+    res.json(sarif);
+  });
+
+  const serveCommercialOverview = (req: express.Request, res: express.Response) => {
+    try {
+      const tenantId = getTenantId(req);
+      const overview = studioStore.getCommercialOverview(tenantId);
+      const rateLimit = peekTenantRateLimit(tenantId, overview.plan.rpm_limit);
+      res.json({
+        ...overview,
+        rateLimit,
+        availablePlans: Object.values(COMMERCIAL_PLANS),
+        aggregateMetrics: studioStore.getCommercialAggregateMetrics(),
+      });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  };
+  app.get('/api/commercial/overview', serveCommercialOverview);
+  app.get('/api/v10/commercial/overview', serveCommercialOverview);
+
+  app.post('/api/commercial/plan', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      const tier = ((req.body as { tier?: string })?.tier || '').trim() as CommercialPlanTier;
+      const plan = studioStore.updateTenantPlan(tenantId, tier);
+      emitEvent('studio-system', 'pty.line', `[commercial] tenant=${tenantId} upgraded/changed plan -> ${plan.plan_tier}`);
+      res.json({ plan, rateLimit: peekTenantRateLimit(tenantId, plan.rpm_limit) });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  app.post('/api/commercial/keys', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      const body = (req.body ?? {}) as { name?: string; scopes?: string[] };
+      const issued = studioStore.createApiKey(
+        tenantId,
+        body.name || 'Production Worker Key',
+        Array.isArray(body.scopes) && body.scopes.length > 0
+          ? body.scopes
+          : ['read', 'worker', 'mcp', 'openant']
+      );
+      emitEvent(
+        'studio-system',
+        'pty.line',
+        `[commercial] issued SHA-256 hashed API key ${issued.record.key_prefix}... for ${tenantId}`
+      );
+      res.status(201).json({
+        apiKey: issued.record,
+        plainTextKey: issued.plainTextKey,
+      });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  app.delete('/api/commercial/keys/:id', (req, res) => {
+    try {
+      const tenantId = getTenantId(req);
+      const revoked = studioStore.revokeApiKey(tenantId, req.params.id);
+      emitEvent('studio-system', 'pty.line', `[commercial] revoked API key ${revoked.key_prefix}...`);
+      res.json({ revoked: true, apiKey: revoked });
+    } catch (err) {
+      handleStudioError(res, err);
+    }
+  });
+
+  app.get('/api/commercial/whoami', (req, res) => {
+    const authHeader = (req.header('authorization') || '').trim();
+    const apiKeyHeader = (req.header('x-api-key') || '').trim();
+    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const token = apiKeyHeader || bearer;
+    if (!token) {
+      res.status(401).json({ error: 'Provide Authorization: Bearer pvl_live_... or X-Api-Key.' });
+      return;
+    }
+    const verified = studioStore.verifyApiKey(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Invalid or revoked API key.' });
+      return;
+    }
+    res.json(verified);
+  });
+
+  app.get('/api/v10/benchmark', (_req, res) => {
+    res.json({
+      product: 'PavelAI Studio Autonomous Ship',
+      competitors: [
+        'Knostic OpenAnt',
+        'Manus 2.0',
+        'Perplexity Enterprise',
+        'LangGraph / CrewAI Enterprise',
+      ],
+      rows: COMPETITOR_BENCHMARK_ROWS,
+      summary: {
+        totalDimensions: COMPETITOR_BENCHMARK_ROWS.length,
+        pavelAiNativeCount: COMPETITOR_BENCHMARK_ROWS.length,
+        openAntUrl: 'https://github.com/knostic/OpenAnt',
+      },
+    });
+  });
+
+  app.get('/metrics', (_req, res) => {
+    const storageMetrics = studioStore.getStorageMetrics();
+    const agg = studioStore.getCommercialAggregateMetrics();
+    const text = formatPrometheusMetrics({
+      uptimeSeconds: Math.floor(process.uptime()),
+      httpRequestsTotal,
+      workerDispatchesTotal: getWorkerDispatchHistory(100).length,
+      rlEpisodesTotal: rlEpisodes.length,
+      missionsTotal: missions.length,
+      documentsTotal: documents.length,
+      openAntScansTotal: agg.openAntScansTotal,
+      openAntConfirmedTotal: agg.openAntConfirmedTotal,
+      foreignKeysEnforced: storageMetrics.foreignKeysEnforced,
+      apiKeysActiveTotal: agg.activeApiKeysTotal,
+    });
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(text);
   });
 
   if (!isProduction) {

@@ -20,6 +20,7 @@ import type {
   WorkflowDocument,
   WorkflowEvent,
 } from '../engine/types.ts';
+import { SwarmTopologyGraph } from './SwarmTopologyGraph.tsx';
 
 interface MissionControlViewProps {
   mission: Mission | undefined;
@@ -47,7 +48,7 @@ interface MissionControlViewProps {
   ) => Promise<{ verified: boolean; artifactHash: string; publicKeyFingerprint: string }>;
 }
 
-type WorkbenchPaneTab = 'plan' | 'terminal' | 'evidence' | 'document';
+type WorkbenchPaneTab = 'plan' | 'topology' | 'terminal' | 'evidence' | 'document';
 
 function taskStatusBadge(status: MissionTask['status']): {
   label: string;
@@ -442,6 +443,7 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
             {(
               [
                 { id: 'plan', label: 'Plan & DAG' },
+                { id: 'topology', label: 'Swarm Topology' },
                 { id: 'terminal', label: 'Terminal' },
                 { id: 'evidence', label: `Evidence (${claims.length})` },
                 { id: 'document', label: 'Document' },
@@ -472,18 +474,31 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5">
+          {workbenchTab === 'topology' && (
+            <SwarmTopologyGraph mission={mission} events={events} />
+          )}
+
           {workbenchTab === 'plan' && mission && (
             <div className="space-y-5">
               {/* SVG Task Dependency Graph */}
               <div className="rounded-lg border border-[#232B38] bg-[#0D1117] p-4">
-                <div className="mb-3 flex items-center justify-between text-xs">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-slate-200">
                     Execution Task DAG
                   </span>
-                  <span className="tabular-nums text-slate-400">
-                    {mission.tasks.filter((t) => t.status === 'completed').length}/
-                    {mission.tasks.length} nodes completed
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="tabular-nums text-slate-400">
+                      {mission.tasks.filter((t) => t.status === 'completed').length}/
+                      {mission.tasks.length} nodes completed
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setWorkbenchTab('topology')}
+                      className="rounded border border-[#334155] bg-[#161C26] px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:border-sky-400/50 hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      Swarm Topology →
+                    </button>
+                  </div>
                 </div>
                 <div className="w-full">
                   <svg

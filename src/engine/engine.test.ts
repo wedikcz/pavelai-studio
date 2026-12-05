@@ -129,3 +129,148 @@ test('evaluateOfflineScenario evaluates hypothetical efficiency shifts without a
   assert.ok(typeof result.efficiencyAnalysis === 'string');
 });
 
+test('buildEpisodeTimeline reconciles intermediate step states, latencies, and final episode reward', async () => {
+  const { buildEpisodeTimeline } = await import('./rlHarness.ts');
+  const verifiedEp = INITIAL_RL_EPISODES[0];
+  const steps = buildEpisodeTimeline(verifiedEp);
+
+  assert.equal(steps.length, 5);
+  assert.equal(steps[0].stepNumber, 1);
+  assert.equal(steps[4].stepNumber, 5);
+  assert.equal(steps[4].stateHashAfter, verifiedEp.stateHash);
+  assert.equal(steps[4].elapsedMs, verifiedEp.latencyMs);
+  assert.equal(steps[4].cumulativeTokens, verifiedEp.tokenCount);
+  assert.equal(steps[4].cumulativeReward, verifiedEp.reward);
+  assert.equal(
+    steps[4].cumulativeComponents.groundingScore,
+    verifiedEp.components.groundingScore
+  );
+
+  // Blocked episode should halt gracefully from step 3 onward
+  const blockedEp = {
+    ...verifiedEp,
+    id: 'ep-blocked-test',
+    reward: 0.12,
+    outcome: 'blocked' as const,
+    components: {
+      groundingScore: 0.1,
+      determinismBonus: 0.08,
+      latencyPenalty: -0.04,
+      costPenalty: -0.02,
+      humanApprovalBonus: 0,
+    },
+  };
+  const blockedSteps = buildEpisodeTimeline(blockedEp);
+  assert.equal(blockedSteps[0].status, 'completed');
+  assert.equal(blockedSteps[2].status, 'blocked');
+  assert.equal(blockedSteps[4].cumulativeReward, blockedEp.reward);
+});
+
+test('buildSwarmTopologyGraph maps Studio swarm handoffs and falls back cleanly without Studio payload', async () => {
+  const { buildSwarmTopologyGraph } = await import('./swarmTopology.ts');
+
+  const fallbackGraph = buildSwarmTopologyGraph({});
+  assert.equal(fallbackGraph.nodes.length, 3);
+  assert.equal(fallbackGraph.links.length, 3);
+  assert.ok(fallbackGraph.totalHandoffs > 0);
+
+  const studioGraph = buildSwarmTopologyGraph({
+    swarms: [
+      {
+        id: 'swm-doc-alpha',
+        tenant_id: 'tenant-redhat-sec',
+        project_id: 'proj-zero-trust',
+        name: 'DocSynthesis Alpha',
+        orchestration_mode: 'handoff-dag',
+        status: 'active',
+        created_at: new Date().toISOString(),
+        members: [
+          {
+            agent_id: 'agt-planner',
+            agent_name: 'Atlas Planner',
+            role: 'orchestrator',
+            handoff_role: 'plan',
+            step_order: 1,
+            status: 'online',
+          },
+          {
+            agent_id: 'agt-grounder',
+            agent_name: 'Perplex Grounder',
+            role: 'researcher',
+            handoff_role: 'ground',
+            step_order: 2,
+            status: 'online',
+          },
+          {
+            agent_id: 'agt-verifier',
+            agent_name: 'Sentinel Verifier',
+            role: 'verifier',
+            handoff_role: 'verify',
+            step_order: 3,
+            status: 'online',
+          },
+        ],
+      },
+    ],
+    agents: [
+      {
+        id: 'agt-standby',
+        tenant_id: 'tenant-redhat-sec',
+        name: 'Standby Auditor',
+        role: 'auditor',
+        model_name: 'gpt-oss-20b',
+        status: 'standby',
+        last_heartbeat: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        swarms: [],
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 'run-1',
+        tenant_id: 'tenant-redhat-sec',
+        project_id: 'proj-zero-trust',
+        swarm_id: 'swm-doc-alpha',
+        session_id: null,
+        objective: 'Test topology',
+        status: 'completed',
+        current_step: 3,
+        artifact_markdown: '# Test',
+        error_message: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        steps: [
+          {
+            id: 's1',
+            step_index: 1,
+            agent_id: 'agt-planner',
+            step_name: 'plan',
+            status: 'completed',
+            attempts: 1,
+            reward_share: 0.333,
+            checkpoint_json: '{}',
+            error_message: null,
+          },
+          {
+            id: 's2',
+            step_index: 2,
+            agent_id: 'agt-grounder',
+            step_name: 'ground',
+            status: 'completed',
+            attempts: 2,
+            reward_share: 0.213,
+            checkpoint_json: '{}',
+            error_message: null,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(studioGraph.swarmName, 'DocSynthesis Alpha');
+  assert.equal(studioGraph.nodes.length, 4); // 3 members + 1 standby fallback agent
+  assert.ok(studioGraph.totalRecoveries >= 1);
+  assert.ok(studioGraph.links.some((l) => l.protocolLabel === 'rl-reward-feedback'));
+  assert.ok(studioGraph.links.some((l) => l.protocolLabel === 'error-fallback'));
+});
+

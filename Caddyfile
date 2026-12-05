@@ -1,0 +1,11 @@
+# Caddyfile for PavelAI Studio
+# Replace :80 with your domain (e.g. pavelai.duckdns.org or your-domain.com) for automatic free HTTPS via Let's Encrypt!
+
+:80 {
+    reverse_proxy app:3000
+}
+
+# Example with domain and SSL:
+# pavelai.yourdomain.com {
+#     reverse_proxy app:3000
+# }

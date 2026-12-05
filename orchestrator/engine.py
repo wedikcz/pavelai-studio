@@ -100,11 +100,17 @@ class WorkflowOrchestrator:
             step_status = "completed" if succeeded else "failed"
             checkpoint_json = json.dumps(state)
 
+            # Step-level credit assignment: baseline split adjusted for retry penalties
+            base_share = 1.0 / max(1, len(steps))
+            penalty = 0.15 if attempts > 1 else 0.0
+            fail_penalty = 0.5 if not succeeded else 0.0
+            reward_share = max(0.0, round(base_share - penalty - fail_penalty, 3))
+
             with self.store.session() as conn:
                 conn.execute(
                     """INSERT OR REPLACE INTO workflow_steps
-                       (id, run_id, tenant_id, step_index, agent_id, step_name, status, attempts, checkpoint_json, error_message, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (id, run_id, tenant_id, step_index, agent_id, step_name, status, attempts, reward_share, checkpoint_json, error_message, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         step_id,
                         run_id,
@@ -114,6 +120,7 @@ class WorkflowOrchestrator:
                         step.step_name,
                         step_status,
                         attempts,
+                        reward_share,
                         checkpoint_json,
                         None if succeeded else last_error,
                         utc_now(),
@@ -130,6 +137,7 @@ class WorkflowOrchestrator:
                     "step_name": step.step_name,
                     "agent_id": active_agent,
                     "attempts": attempts,
+                    "reward_share": reward_share,
                     "status": step_status,
                     "recovered": attempts > 1,
                 }

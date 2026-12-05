@@ -11,6 +11,7 @@ def handle_chat_completions(
     tenant_id: str,
     payload: dict[str, Any],
     project_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any] | Iterator[str]:
     """
     OpenAI-compatible /v1/chat/completions handler.
@@ -26,6 +27,19 @@ def handle_chat_completions(
 
     model = str(payload.get("model") or "Qwen3.8-27B")
     stream = bool(payload.get("stream", False))
+
+    if not stream and idempotency_key:
+        cached = store.get_idempotent_response(tenant_id, idempotency_key)
+        if cached:
+            if cached.get("endpoint") != "/v1/chat/completions":
+                raise StudioError(
+                    f"Idempotency key '{idempotency_key}' was already bound to endpoint '{cached.get('endpoint')}'.",
+                    status_code=409,
+                    code="idempotency_endpoint_mismatch",
+                )
+            body = dict(cached["response_body"])
+            body["pavelai_idempotent_replay"] = True
+            return body
 
     # 1. Pre-stream tenant-scoped grounding (executes and closes DB session cleanly BEFORE streaming)
     grounding_sources: list[dict[str, Any]] = []
@@ -49,11 +63,12 @@ def handle_chat_completions(
     )
 
     if not stream:
-        return {
+        response_payload = {
             "id": "chatcmpl-pavelai-sync",
             "object": "chat.completion",
             "model": model,
             "pavelai_grounding": grounding_sources,
+            "pavelai_idempotent_replay": False,
             "choices": [
                 {
                     "index": 0,
@@ -62,6 +77,15 @@ def handle_chat_completions(
                 }
             ],
         }
+        if idempotency_key:
+            store.save_idempotent_response(
+                tenant_id,
+                idempotency_key,
+                "/v1/chat/completions",
+                200,
+                response_payload,
+            )
+        return response_payload
 
     # 2. Pure generator — NO open DB session needed inside the streaming loop
     def sse_generator() -> Iterator[str]:
